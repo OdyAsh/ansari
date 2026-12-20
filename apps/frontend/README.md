@@ -1,6 +1,6 @@
 # Ansari — frontend (`apps/frontend`)
 
-The Ansari app: an Expo (SDK 57, React Native 0.86, React 19.2) client for
+The Ansari app: an Expo (SDK 58, React Native 0.88, React 19.3) client for
 iOS, Android and web (react-native-web), on the **Replit-sourced design**
 (dark mode, collapsible sidebar, source panel, a motion/layout/radius token
 system) and **wired end-to-end to this repo's backend** (`apps/api`) — auth,
@@ -29,7 +29,10 @@ End to end against `apps/api` (staging by default — see `lib/api/config.ts`):
   `resolveBaseUrl()` (`EXPO_PUBLIC_API_URL`, defaulting to staging).
 - Signing in is a sheet over the current screen (`components/AuthSheet.tsx`,
   raised through `lib/authSheet.ts`): a bottom sheet on a phone, a centred
-  dialog on desktop, with Apple/Google buttons that are UI only for now.
+  dialog on desktop. Its Apple and Google buttons sign in with provider ID
+  tokens (#466), each shown only when its id is set for the platform: see
+  `docs/self-hosting.md` ("The app's sign-in ids") and
+  `docs/social-sign-in-runbook.md`.
   `/login` and `/register` still work as links; they land on `/` with the
   sheet open. `AuthProvider` is mounted in
   `_layout.tsx` and registers the bearer-token + 401-refresh bridges for
@@ -77,14 +80,19 @@ pnpm --filter ansari-frontend build:icons # regenerate icon rasters + public/ (n
 
 (`pnpm frontend <script>` is the root alias for the same filter.) Lint and
 typecheck run through the graph: `pnpm exec turbo run lint typecheck --filter
-ansari-frontend...`. `typecheck` depends on `gen:types` (uniwind codegen), so
+ansari-frontend...`. `typecheck` depends on `gen:types` (uniwind codegen and the i18n key types), so
 run it through turbo, or run `pnpm gen:types` first from this directory.
 
 `lib/api/config.ts` defaults the API and auth base URLs to staging
 (`https://api-staging.askansari.ai`, `https://auth-staging.askansari.ai`);
 override them together with `EXPO_PUBLIC_API_URL` and `EXPO_PUBLIC_AUTH_URL`
 in `.env.local` (see `.env.local.example`). Those are the app's only
-environment variables.
+environment variables. Since SDK 58 (#428), a development bundle
+(`expo start`) reads the `.env*` files at runtime and lets them win over
+variables set in the shell, even with `EXPO_NO_DOTENV=1`: to point a dev
+build somewhere else, edit `.env.local` rather than prefixing the command.
+Exports (`expo export`, the web image, EAS builds) still inline the shell's
+values over the files, as before.
 
 Then: home screen (dark-mode-capable, sidebar, ambient palm-shadow layer) →
 ask a question and watch the answer stream in → open a past thread from the
@@ -92,15 +100,66 @@ sidebar → sidebar collapses/expands (desktop) or opens as a drawer (narrow
 width) → open the source panel from a citation → "Log in" (rail or account
 corner) → About page.
 
-### Uniwind: installed, wired, unused
+### Uniwind: installed, not wired, unused
 
-`uniwind` and Tailwind are dependencies, `metro.config.js` wraps the config
-in `withUniwindConfig` (CSS entry `src/global.css`), and the `gen:types` task
-generates `uniwind-types.d.ts` (gitignored; `types.d.ts` and
-`uniwind-env.d.ts` are committed). The UI itself is `StyleSheet`-only, and
+`uniwind` and Tailwind are dependencies, and the `gen:types` task generates
+`uniwind-types.d.ts` (gitignored; `types.d.ts` and `uniwind-env.d.ts` are
+committed). `metro.config.js` does **not** wrap the config in
+`withUniwindConfig`: that wrapper replaces every `react-native` import with
+Uniwind's own re-export shim, which (through uniwind 1.14.0) lacks React
+Native 0.88's new exports such as `AssetRegistry`. expo-asset 58 imports it,
+so with the wrapper every icon font fails on native (#428). Re-wiring is
+#264's call once upstream forwards the new exports. Because `tsconfig.json`
+still includes `uniwind-env.d.ts`, `<View className="…">` typechecks but does
+nothing while Uniwind is unwired; `lib/no-classname.test.ts` fails on any JSX
+`className` under `app/` and `components/` until it is re-wired (remove the
+test then). The UI itself is `StyleSheet`-only, and
 `app/_layout.tsx` deliberately does **not** import `src/global.css`:
 Tailwind's preflight reset would restyle it on the web. Adopting Uniwind
 for new UI is a separate product decision.
+
+## Interface languages (#499)
+
+Every user-facing string is a key in `locales/en/<namespace>.json`; the
+architecture is in `codev/resources/arch.md` ("Interface language and
+direction").
+
+- **Adding a string.** Add the key to the English JSON, read it with
+  `const t = useT()` (components) or `t` from `@/lib/i18n` (outside React,
+  at call time, never at import), then run, from this directory:
+
+  ```bash
+  node scripts/i18n-sync.mjs   # drafts the key in all seven languages
+  pnpm gen:types               # or anything through turbo, so tsc knows the key
+  ```
+
+  Every language must stay complete (`tests/i18n-catalogue.test.ts` fails
+  until the sync has run). The sync writes the English text as a `draft` in
+  each language, adds it to `pending` for an offered language, and
+  regenerates the review lists; it also removes a key English no longer
+  has. A reader never sees a draft: a build that does not show drafts
+  registers none, so the key reads in English until it is reviewed.
+  `tests/i18n-literals.test.ts` fails on literal text left in code.
+- **A language's catalogue** is generated once from the reviewed legacy
+  translations, then completed with drafts:
+  `node scripts/import-legacy-locales.mjs <lang>` (`--check` re-diffs the
+  legacy values; run by hand, never in CI).
+- **Review.** `node scripts/i18n-review.mjs <lang>` writes
+  `locales/review/<lang>.md`: every draft or missing key, and the legacy
+  mappings to confirm. A reviewer clears an entry by marking it
+  `{"source":"reviewed"}` in `locales/<lang>/_provenance.json`.
+- **Offering** a language is adding it to `locales/offered.json` as
+  `"<code>": {"pending": []}`. The catalogue test refuses while the language
+  holds a draft or lacks a key (in its own plural forms) that `pending` does
+  not name, and the offering commit names none. Afterwards only the sync
+  adds to `pending` (keys that arrive later), and takes a key out once it is
+  reviewed. Only English is offered today.
+- **Seeing drafts.** There is no flag. Drafts are shown in the language
+  selector on a development build, an EAS `development` or `preview`
+  build, a web bundle built against the staging API, and a localhost
+  page; never in production.
+- **Fonts.** `pnpm build:fonts` regenerates the Arabic and Tamil web
+  subsets in `public/fonts/` (`--check` reports a stale one).
 
 ## What is left of the vendored Replit client
 
@@ -171,8 +230,9 @@ for five changes the upgrade forced or exposed:
 | `Sidebar`'s `style` prop typed as `Animated.View`'s | reanimated 4.5 typing |
 | `composerBottomPad` (`constants/layout.ts`) marked `'worklet'` | both screens call it inside `useAnimatedStyle`, which runs on the UI thread on native; unmarked, it threw "Tried to synchronously call a Remote Function". Pre-existing since #121; `lib/worklets.test.ts` now scans every worklet body for unmarked calls |
 
-The React Compiler lint rules from eslint-config-expo 57 are warnings for
-now (see `eslint.config.mjs`); fixing them is part of #264.
+The React Compiler lint rules from eslint-config-expo (57, and 58 since
+#428; both ship eslint-plugin-react-hooks v7) are warnings for now (see
+`eslint.config.mjs`); fixing them is part of #264.
 
 ## Builds
 
@@ -186,8 +246,8 @@ with the legacy store app's identity (`legacy/frontend-app/app.json`): name
 **Native builds and over-the-air updates go through GitHub Actions.** The
 workflows dispatch EAS Build / EAS Update for the profiles and channels in
 `eas.json`; see [RELEASE.md, "Native builds and updates"](../../RELEASE.md#native-builds-and-updates)
-(added by #268 / PR #269) for the profiles, the environments and who approves
-production.
+(added by #268 / PR #269) for the profiles, the GitHub Environments and the
+Expo token. No run waits for an approval, `production` included.
 
 > ⚠️ The `production` channel (`eas update --channel production`) and
 > `eas submit` reach real users. Day-to-day work uses `development` /
@@ -212,9 +272,17 @@ custom shell in `public/index.html`. Deployment is a Caddy-served Docker
 image (`Dockerfile.web`, built from the repo root:
 `docker build -f apps/frontend/Dockerfile.web .`) on Railway; `railway.toml`
 is the reviewable record of the dashboard settings. `EXPO_PUBLIC_API_URL` and
-`EXPO_PUBLIC_AUTH_URL` are baked in at build time — set both on the Railway
-service, for the same environment (or leave both unset for the staging
-defaults); changing either requires a redeploy.
+`EXPO_PUBLIC_AUTH_URL` are baked in at build time — both are mandatory on
+every Railway web service built from `Dockerfile.web` (today staging web only; a
+production `apps/frontend` service when one is created, #305), for the same
+environment. Production web stays on `legacy/frontend-web` for now (#416): its own
+Dockerfile, `EXPO_PUBLIC_API_V2_URL`, no such guard. The image build fails
+at its guard (`scripts/check-web-env.mjs`) when either is unset or when only one
+names production (the staging defaults serve local builds only); changing
+either requires a redeploy. The image also takes two optional sign-in ids,
+`EXPO_PUBLIC_GOOGLE_WEB_CLIENT_ID` and `EXPO_PUBLIC_APPLE_SERVICES_ID` (#466), and
+never the two iOS-only ones. Its Caddyfile answers `/auth/apple`, Apple's return
+URL, with a fixed page that only closes itself.
 
 ## Layout
 
@@ -236,6 +304,6 @@ apps/frontend/
   lib/suggested-topics.ts    static suggested-questions list (consumed by lib/api/hooks.ts)
   assets/                    redrawn icons, ambient-shadow video
   public/                    web shell: index.html, fonts, icons, manifest (scripts/build-icons.mjs)
-  src/global.css             Uniwind/Tailwind CSS entry (wired, not imported; see above)
+  src/global.css             Uniwind/Tailwind CSS entry (not wired, not imported; see above)
   vendor/api-client-react/   custom-fetch.ts (fetch runtime) + generated/api.schemas.ts (types); see above
 ```

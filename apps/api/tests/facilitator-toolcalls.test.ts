@@ -98,7 +98,7 @@ vi.mock('@/lib/ai/inkling-client', () => ({
 }));
 
 vi.mock('@/lib/ai/prompts/facilitator', () => ({
-  FACILITATOR_SYSTEM_PROMPT: 'BASE_PROMPT',
+  FACILITATOR_SYSTEM_PROMPT: 'BASE_PROMPT\nCITATION FORMAT (VERY IMPORTANT):',
   TOOL_CONTINUATION_DIRECTIVE: 'CONTINUATION_DIRECTIVE',
 }));
 
@@ -398,7 +398,8 @@ describe('terminal error events carry the accumulated records', () => {
     const events = await collect(runFacilitator([userMessage('q')]));
     const t = terminal(events);
     expect(t.type).toBe('error');
-    expect(t.data).toBe('vertex exploded');
+    expect(t.data).toBe('Something went wrong. Please try again.');
+    expect((t as { failure?: { error?: Error } }).failure?.error?.message).toBe('vertex exploded');
     expect(pairs(t.toolCalls!)).toHaveLength(2);
   });
 

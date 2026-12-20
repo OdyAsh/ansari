@@ -3,7 +3,7 @@ import {
   AppState,
   Platform,
   StyleSheet,
-  type View,
+  type ViewInstance,
   type ViewStyle,
 } from 'react-native';
 import { Image } from 'expo-image';
@@ -200,6 +200,8 @@ const MASK_KEYFRAMES = Object.fromEntries(
       `${i * 2}%`,
       {
         transform: [
+          // physical-direction: the palm shadow's drift is scenery, not
+          // layout; it does not mirror.
           { translateX: Math.sin(turn) * MASK_PAN_X },
           { translateY: Math.sin(2 * turn) * MASK_PAN_Y },
           { scale: MASK_SCALE },
@@ -528,7 +530,7 @@ const SEEK_SETTLE_MS = 200;
  */
 function useClipBuffered(
   player: VideoPlayer,
-  hostRef: React.RefObject<View | null>,
+  hostRef: React.RefObject<ViewInstance | null>,
 ): boolean {
   const [buffered, setBuffered] = useState(Platform.OS !== 'web');
 
@@ -664,7 +666,7 @@ function AmbientVideoPlayer({
   }, [status]);
   const live = (Platform.OS === 'web' || ready) && !failed;
 
-  const hostRef = useRef<View>(null);
+  const hostRef = useRef<ViewInstance>(null);
   const clipBuffered = useClipBuffered(player, hostRef);
 
   // Warm-up. On the web a browser fetches nothing until something asks it

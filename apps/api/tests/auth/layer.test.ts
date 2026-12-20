@@ -41,6 +41,7 @@ import { GET as threadGet } from '../../src/app/api/v2/threads/[id]/route';
 import { GET as adminStats } from '../../src/app/api/v2/admin/stats/route';
 import { POST as chatCompletions } from '../../src/app/api/v1/chat/completions/route';
 import { resetEnvCache } from '@/lib/config';
+import { SERVICE_KEY_MAX_LENGTH } from '@/lib/auth-service/client';
 import { banUserByEmail } from '../../../../packages/auth/src/users';
 import {
   API_EGRESS_IP,
@@ -488,20 +489,14 @@ describe('scenario 25: ownership is unchanged on the switched routes', () => {
 });
 
 describe('the machine callers, both directions', () => {
-  const LEADERBOARD_KEY = 'leaderboard-key-for-the-layer-suite-0123456789';
-
-  beforeEach(() => {
-    process.env.LEADERBOARD_API_KEY = LEADERBOARD_KEY;
-    resetEnvCache();
-  });
-
-  afterEach(() => {
-    delete process.env.LEADERBOARD_API_KEY;
-    resetEnvCache();
-  });
+  // An api service key in the issued shape (#441). No variable holds one.
+  const API_KEY = `ansari_api_development_${'qT'.repeat(32)}`;
 
   it('a user JWT on /api/v1/chat/completions gets 401 and is never verified as a JWT', async () => {
     const { access } = await registerUser(nextEmail('machine'));
+    // A JWT is longer than any service key (256 characters at most), so the
+    // route refuses it as no key at all: not even the key verify is called.
+    expect(access.length).toBeGreaterThan(SERVICE_KEY_MAX_LENGTH);
     const fetchSpy = vi.spyOn(globalThis, 'fetch');
     const res = await call(chatCompletions, {
       token: access,
@@ -511,16 +506,123 @@ describe('the machine callers, both directions', () => {
     expect(fetchSpy.mock.calls.filter(([url]) => String(url).startsWith(service.publicUrl))).toHaveLength(0);
   });
 
-  it('LEADERBOARD_API_KEY on a JWT route gets 401', async () => {
-    expect(await call(threadsGet, { token: LEADERBOARD_KEY })).toEqual({
+  it('an api service key on a JWT route gets 401', async () => {
+    expect(await call(threadsGet, { token: API_KEY })).toEqual({
       status: 401,
       body: { detail: 'Invalid or expired token' },
     });
   });
 
-  it('there is no Next.js middleware in front of the routes', () => {
-    expect(existsSync(path.resolve(__dirname, '../../src/middleware.ts'))).toBe(false);
+  // Until #441's Amendment A3 this pinned "no middleware at all". The owner
+  // then asked for a service-wide per-IP cap in middleware, so the pin is now
+  // what the first one protected: authentication happens in the routes, and
+  // the one middleware only counts.
+  it('the one Next.js middleware only rate-limits: it imports nothing that authenticates, calls nothing and reads no token', () => {
     expect(existsSync(path.resolve(__dirname, '../../middleware.ts'))).toBe(false);
+    const apiRoot = path.resolve(__dirname, '../..');
+    const packagesRoot = path.resolve(apiRoot, '../../packages');
+    // Every specifier a file names: `from '…'`, a bare `import '…'`, a dynamic
+    // `import('…')` and a `require('…')`.
+    const importsOf = (file: string) =>
+      [
+        ...readFileSync(path.resolve(apiRoot, file), 'utf8').matchAll(
+          /(?:\bfrom\s*|\bimport\s*\(\s*|\brequire\s*\(\s*|^\s*import\s+)['"]([^'"]+)['"]/gm,
+        ),
+      ]
+        .map((m) => m[1])
+        .sort();
+    // The file a specifier names, relative to apps/api, or null for a module
+    // from node or node_modules. The two workspace packages are source-only,
+    // so they are followed like local files.
+    const WORKSPACE_SOURCES: Record<string, string> = {
+      '@ansari/server-errors': 'server-errors/src/index.ts',
+      '@ansari/types/environment': 'types/src/environment.ts',
+    };
+    const fileOf = (specifier: string, from: string): string | null => {
+      let base: string;
+      if (specifier in WORKSPACE_SOURCES) base = path.resolve(packagesRoot, WORKSPACE_SOURCES[specifier]);
+      else if (specifier.startsWith('@ansari/')) throw new Error(`${from} imports ${specifier}: name its source file in WORKSPACE_SOURCES`);
+      else if (specifier.startsWith('@/lib/')) base = path.resolve(apiRoot, 'lib', specifier.slice('@/lib/'.length));
+      else if (specifier.startsWith('@/db/')) base = path.resolve(apiRoot, 'db', specifier.slice('@/db/'.length));
+      else if (specifier.startsWith('@/')) base = path.resolve(apiRoot, 'src', specifier.slice('@/'.length));
+      else if (specifier.startsWith('.')) base = path.resolve(apiRoot, path.dirname(from), specifier);
+      else return null;
+      const found = [base, `${base}.ts`, `${base}.tsx`, path.join(base, 'index.ts')].find(
+        (candidate) => existsSync(candidate) && statSync(candidate).isFile(),
+      );
+      if (!found) throw new Error(`${from} imports ${specifier}, which names no file`);
+      return path.relative(apiRoot, found).split(path.sep).join('/');
+    };
+    // Since #479 the middleware is exported through the reporting wrapper and
+    // the limiter writes its one log line through the report module, so both
+    // lists name it. The rule this pin protects is unchanged, and the report
+    // module is held to it below: it logs and sends events, and nothing in it
+    // authenticates, calls a service or reads a token.
+    //
+    // The list is every file the middleware loads, each with its exact
+    // imports. It is checked against a walk of the imports themselves, so a
+    // file reached through a new import fails here until it is listed and
+    // read: the pin cannot stop one step short of what the middleware loads.
+    //
+    // With the failure texts (#489) the helper reads its wording from
+    // lib/report/failure-texts.ts, a table of fixed strings that imports
+    // nothing, so that file is listed. The wrapper no longer keeps a tally per
+    // request, so lib/report/index.ts and the outside list lose
+    // `node:async_hooks`.
+    const PINNED: Record<string, string[]> = {
+      'src/middleware.ts': [
+        '@/lib/config',
+        '@/lib/ip-rate-limit',
+        '@/lib/report/places',
+        '@/lib/report/route',
+        'next/server',
+        'next/server',
+      ],
+      'lib/config.ts': ['@ansari/types/environment', 'zod'],
+      'lib/ip-rate-limit.ts': ['./cors-headers', './rate-limit', './report', 'next/server', 'node:crypto'],
+      'lib/rate-limit.ts': ['next/server', 'node:net'],
+      'lib/cors-headers.ts': [],
+      'lib/report/route.ts': ['./answers', './index', './places', './unreported', './unreported', 'next/navigation'],
+      'lib/report/answers.ts': ['../error-response', './failure-texts', './index', './places', 'next/server'],
+      'lib/report/failure-texts.ts': [],
+      'lib/report/index.ts': ['../log', './places', '@ansari/server-errors', '@sentry/nextjs'],
+      'lib/report/places.ts': [],
+      'lib/report/unreported.ts': [],
+      'lib/log.ts': [],
+      'lib/error-response.ts': ['next/server'],
+      '../../packages/server-errors/src/index.ts': [],
+      '../../packages/types/src/environment.ts': [],
+    };
+    const reached = new Set<string>();
+    const outside = new Set<string>();
+    const queue = ['src/middleware.ts'];
+    while (queue.length > 0) {
+      const file = queue.pop() as string;
+      if (reached.has(file)) continue;
+      reached.add(file);
+      for (const specifier of importsOf(file)) {
+        const next = fileOf(specifier, file);
+        if (next === null) outside.add(specifier);
+        else queue.push(next);
+      }
+    }
+    expect([...reached].sort()).toEqual(Object.keys(PINNED).sort());
+    for (const [file, imports] of Object.entries(PINNED)) {
+      expect({ file, imports: importsOf(file) }).toEqual({ file, imports });
+    }
+    // Everything the middleware loads that is not a file of this repository.
+    expect([...outside].sort()).toEqual([
+      '@sentry/nextjs',
+      'next/navigation',
+      'next/server',
+      'node:crypto',
+      'node:net',
+      'zod',
+    ]);
+    for (const file of reached) {
+      const source = readFileSync(path.resolve(apiRoot, file), 'utf8');
+      expect({ file, clean: !/\bfetch\(|jose|jwtVerify|verifyServiceKey|authServiceFetch/.test(source) }).toEqual({ file, clean: true });
+    }
   });
 });
 
@@ -665,7 +767,7 @@ describe('every switched route requires a verified JWT', () => {
             body: method === 'GET' ? undefined : '{}',
           });
           const response = await handler(request, context);
-          const name = `${method} ${path.relative(SRC, file)}`;
+          const name = `${method} ${path.relative(SRC, file).split(path.sep).join('/')}`;
           if (PUBLIC.has(name)) {
             expect(response.status, `${name} is public`).not.toBe(401);
             continue;

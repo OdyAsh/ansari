@@ -6,31 +6,31 @@ migration runbook were both proven in real releases on 2026-08-02.
 
 ## Deployment model
 
-- **`develop`** is the integration branch. It is protected: PRs only, with the
-  required CI checks from `.github/workflows/ci.yml` —
-  `backend (lint, typecheck, test, build)`, `frontend (lint, typecheck)`, and
-  `gitleaks (secret scan)`. Of these, `develop`'s protection currently *requires*
-  `backend (lint, typecheck, test, build)` and `gitleaks (secret scan)`.
+- **`develop`** is the integration branch. It is protected: PRs only, with seven
+  required CI checks, which are every job of `.github/workflows/ci.yml`:
+  `gitleaks (secret scan)`, `api (lint, typecheck, test, build)`,
+  `auth (lint, typecheck, test, build)`, `frontend (lint, typecheck)`,
+  `eval (lint, typecheck, test)`, `repo scans (lint, typecheck, test)` and
+  `whatsapp service (lint, typecheck, test, build)`. One more check is
+  not required: `MCP application` (`.github/workflows/mcp.yml`), which runs
+  only on pull requests that touch its paths. No CI job builds, lints or tests
+  the old projects under `legacy/`.
 
-  > **Naming note (spec 48) — deferred follow-up, not an action before merge.**
-  > The first check's name looks stale and is stale **on purpose**. The monorepo
-  > restructure moved the backend app under `apps/api/` and renamed that CI job's
-  > **ID** to `api`, but its **emitted name** is deliberately left as
-  > `backend (lint, typecheck, test, build)`.
-  >
-  > Required status checks are matched by **name**. Changing what the job emits
-  > would mean the required check never reports again, leaving every PR
-  > unmergeable until a repo admin edits the protection rule — and a job's ID and
-  > emitted name are independent, so keeping the name costs nothing.
-  >
-  > Renaming it is a follow-up that must be done as one coordinated change: edit
-  > `develop`'s required-check name **and** the `name:` line in
-  > `.github/workflows/ci.yml` together. It needs repo-admin access. Do not change
-  > either half on its own.
+  > **Renaming a job, or changing which checks are required.** Required status
+  > checks are matched by the **name** a job emits, not by its id. A required
+  > job renamed on its own never reports under the old name again, which leaves
+  > every PR unmergeable until a repo admin edits the protection rule. So change
+  > the rule on `develop` **and** the `name:` line in `.github/workflows/ci.yml`
+  > together, as one coordinated change; it needs repo-admin access. In the same
+  > pull request, update the recorded list at the top of
+  > `apps/api/tests/contributor-docs.test.ts`: that test cannot read branch
+  > protection, so the list is the record, and it fails until this paragraph
+  > and [CONTRIBUTING.md](CONTRIBUTING.md) agree with it. Read the rule with
+  > `gh api repos/iaser-ai/ansari/branches/develop/protection/required_status_checks`.
 > ### Railway service configuration (spec 48 — monorepo layout)
 >
-> Both services build with the **repo root** as their Root Directory: the pnpm
-> workspace needs the root `pnpm-lock.yaml`, and both Dockerfiles now also
+> The services build with the **repo root** as their Root Directory: the pnpm
+> workspace needs the root `pnpm-lock.yaml`, and the TypeScript Dockerfiles now also
 > `COPY packages packages`. Do **not** set Root Directory to the app folder.
 >
 > | Service | Dockerfile path |
@@ -38,24 +38,74 @@ migration runbook were both proven in real releases on 2026-08-02.
 > | backend | `apps/api/Dockerfile` |
 > | frontend (web) | `apps/frontend/Dockerfile.web` |
 > | auth | `apps/auth/Dockerfile` |
+> | whatsapp | `apps/whatsapp/Dockerfile` |
+> | mcp | `apps/mcp/Dockerfile` |
 >
-> **Watch paths** — set these per service, or Railway rebuilds *both* on every push
+> **`whatsapp` runs the TypeScript service in both environments** (verified 2026-12-19): staging was repointed on
+> 2026-12-15 with #446's merge, production on 2026-12-19. The Python service in `legacy/whatsapp` is deleted, and the
+> `whatsapp-ts` row that recorded the port before cutover is retired.
+>
+> **Watch paths** — set these per service, or Railway rebuilds *every* service on every push
 > (any commit touches the root lockfile):
 >
 > ```
 > backend:   apps/api/**       packages/**  package.json  pnpm-lock.yaml  pnpm-workspace.yaml
 > frontend:  apps/frontend/**  packages/**  package.json  pnpm-lock.yaml  pnpm-workspace.yaml
 > auth:      apps/auth/**      packages/**  package.json  pnpm-lock.yaml  pnpm-workspace.yaml
+> whatsapp:  /apps/whatsapp/**  /packages/**  /package.json  /pnpm-lock.yaml  /pnpm-workspace.yaml  /.dockerignore
+> mcp:       apps/mcp/**       packages/**  package.json  pnpm-lock.yaml  pnpm-workspace.yaml  .dockerignore
 > ```
 >
-> `packages/**` is **not optional**. The shared config packages are copied into both
+> For backend, frontend and auth, `packages/**` is **not optional**. The shared config packages are copied into those
 > images, so a packages-only change alters the built artifact. Omit the pattern and
 > that change ships nothing — no rebuild, no deploy, and no error. The image simply
-> drifts from the repo.
+> drifts from the repo. **mcp watches it defensively:** its build stage copies `packages/` and installs from it, but
+> its only workspace dependency is a devDependency (`@ansari/eslint-config`) and its final image is `dist` plus
+> `package.json`, so today a packages-only change does not alter the shipped image. The pattern stays so that a future
+> runtime dependency cannot ship silently. **whatsapp** (`apps/whatsapp`, the TypeScript service, #358) sits inside the
+> pnpm workspace and copies `packages/`, so it watches the same shared paths as backend.
+> The Dockerfile exposes port 3200, but Railway
+> assigns `PORT` itself and both environments were given 8080, so do not set `PORT` as a service variable.
+> whatsapp and mcp add `.dockerignore`: their images build from the repo root, so that file decides what the build can see.
 >
 > **Deploy settings** — backend healthcheck `/api/health` (timeout 300s), frontend
-> healthcheck `/`, auth healthcheck `/health` (200 only when the auth database
-> answers; timeout 300s); restart ON_FAILURE, max 3 retries.
+> healthcheck `/`, whatsapp healthcheck `/` (timeout 300s), auth healthcheck `/health` (200 only when the auth database
+> answers; timeout 300s), mcp healthcheck `/health` (timeout 300s); restart ON_FAILURE, max 3 retries.
+>
+>
+> **whatsapp service (spec 321, the TypeScript service in `apps/whatsapp`; #358)** — one listener on `PORT`
+> (3200 by default; the public domain's target port must match, and both environments were assigned 8080).
+> Build: repo-root context, `apps/whatsapp/Dockerfile`. Health check `/`. The Meta callback URL is
+> `https://<domain>/whatsapp/v3`, one Meta app per environment. Environment surface (full list in
+> `apps/whatsapp/.env.example`):
+> `ENVIRONMENT` (required: `development`, `staging` or `production`; the same name apps/api and apps/auth use), `BACKEND_SERVER_URL` (apps/api),
+> `AUTH_SERVER_URL` and `AUTH_WHATSAPP_API_KEY` (apps/auth, issue #329),
+> `META_BUSINESS_PHONE_NUMBER_ID`, `META_ACCESS_TOKEN_FROM_SYS_USER`, `META_ANSARI_APP_SECRET` and
+> `META_WEBHOOK_VERIFY_TOKEN` (all four of the same Meta app, all required),
+> `SENTRY_DSN`, `WA_MAINTENANCE_MODE`, `WHATSAPP_CHAT_RETENTION_HOURS`, `LOGGING_LEVEL` (unset = `INFO`).
+> **Prefix routing (issue #363):** one WhatsApp number can feed production, staging and a developer's machine. A message with no prefix is production's, `!s ` is staging's and `!d ` is development's; each environment ignores the others' and drops its own prefix before asking apps/api. On staging, testers must start every message with `!s `.
+> **Order of the Meta steps:** subscribe the production WhatsApp account to the staging (or development) app only once the prefix code is running there. In the other order, staging answers every real user's plain message on the production number, and users get two answers.
+> **`ENVIRONMENT=production` on the production service:** Sentry events are tagged `production`, and `/sentry-debug` is not mounted. The TypeScript service reports errors only: it does not sample traces or profiles (the Python service did, at 0.2).
+>
+> The service refuses to start if a secret above is missing, or if any `MOCK_*` switch is set outside
+> `ENVIRONMENT=development`.
+>
+> **mcp service (issue #364; staging only for now)** — one listener on `PORT` (3000): set `PORT=3000` as a
+> service variable so Railway does not assign its own, and make the public domain's target port match. Build: repo-root context, `apps/mcp/Dockerfile`, which copies `package.json`, the lockfile,
+> the workspace file and `packages/` and runs the root `mcp` script. Health check `/health`. Hosts connect at
+> `https://<domain>/mcp`. Its settings are recorded in `apps/mcp/railway.toml`. Environment, for staging
+> (`mcp-staging.askansari.ai`; full list in `apps/mcp/README.md`):
+>
+> | Variable | Value |
+> |---|---|
+> | `MCP_ALLOWED_HOSTS` | `mcp-staging.askansari.ai` (the server refuses any other Host on `/mcp`) |
+> | `ANSARI_API_BASE_URL` | `https://api-staging.askansari.ai` (the default is production) |
+> | `ANSARI_CLIENT` | `ansari-mcp-staging` |
+> | `ANSARI_API_AUTHORIZATION` | `Bearer ansari_mcp_staging_<64 letters>`: the staging key, made in the staging auth shell with `--client-id ansari-mcp-staging` and set **before** apps/api staging deploys #314 (`docs/cutover/service-keys-runbook.md`) |
+> | `ANSARI_RELEASE` | `${{RAILWAY_GIT_COMMIT_SHA}}`, a Railway reference variable: the commit is mapped here, in the dashboard, because the code reads no `RAILWAY_*` variable (#377). Unset, the release is the application version |
+>
+> `MCP_ALLOWED_ORIGINS` is left unset at first: it defaults to the allowed hosts, and requests without an Origin
+> pass. The Cloudflare Workers path (`apps/mcp/wrangler.jsonc`) is not this deployment.
 >
 > **auth service (spec 300)** — one listener: the public domain
 > (`auth.askansari.ai`, `auth-staging.askansari.ai`) targets `PORT` (3100); set it as
@@ -63,7 +113,8 @@ migration runbook were both proven in real releases on 2026-08-02.
 > client: no private-network hop, no shared secret (spec amendment H-1).
 > It has its OWN Railway Postgres, the auth database, with snapshots or PITR
 > enabled before its first real row, on Postgres 18 (C-4: the owner's service; in staging it
-> already exists, empty; in production it is created or found, and checked empty in window step 1).
+> already exists, empty; in production its schema is already applied, and window step 1 checks it
+> holds no users and no accounts).
 > Its image is the service only: no Postgres client
 > and no migration SQL. The cutover runs from the owner's machine over the Tailscale route
 > (spec amendment H-8; the runbook's "operator environment"). The two operator scripts run from
@@ -71,12 +122,47 @@ migration runbook were both proven in real releases on 2026-08-02.
 > `… scripts/ban-user.ts …`), or in the image from `/repo/apps/auth` with
 > `./node_modules/.bin/tsx scripts/…` (tsx directly: the image has no pnpm for its non-root user).
 >
+> **`ENVIRONMENT` on `backend` and auth (#314 Amendment 3)** — the deployment label, also each
+> service's Sentry environment and the environment in every service key's prefix. It has **no
+> default in any process** (owner, 2026-11-12): every deployed service, every operator shell that
+> runs an apps/auth script, and local dev (`development`) set it. Under `NODE_ENV=production` both
+> services refuse to boot without it, or with `development`:
+>
+> | Service | staging | production |
+> |---|---|---|
+> | `backend` (apps/api) | `ENVIRONMENT=staging` | `ENVIRONMENT=production` |
+> | auth (apps/auth) | `ENVIRONMENT=staging` | `ENVIRONMENT=production` |
+>
+> **Deploy order:** set `ENVIRONMENT` on `backend` and auth, in staging and in production,
+> **before** the deploy that carries #314. A deploy without it fails its healthcheck and Railway
+> keeps the previous deployment.
+>
 > **frontend (web) build variables** — `Dockerfile.web` bakes `EXPO_PUBLIC_API_URL`
-> and `EXPO_PUBLIC_AUTH_URL` into the bundle at build time, so both are set on the
-> Railway service and a change needs a redeploy. They name the SAME environment:
-> production `https://api.askansari.ai` + `https://auth.askansari.ai`, staging
-> `https://api-staging.askansari.ai` + `https://auth-staging.askansari.ai` (the
-> defaults when unset). The web app signs in at `EXPO_PUBLIC_AUTH_URL` (spec 300).
+> and `EXPO_PUBLIC_AUTH_URL` into the bundle at build time, so a change needs a
+> redeploy. **Both are mandatory on every web service built from
+> `apps/frontend/Dockerfile.web`**: today that is staging web only, and a production
+> `apps/frontend` service when one is created (#305). The image build fails at its guard
+> (`apps/frontend/scripts/check-web-env.mjs`, #317) when either is unset or empty,
+> naming the variable. They name the SAME environment: production
+> `https://api.askansari.ai` + `https://auth.askansari.ai`, staging
+> `https://api-staging.askansari.ai` + `https://auth-staging.askansari.ai`; a pair
+> with one production host and not the other fails the build, showing both values.
+> **Production web stays on `legacy/frontend-web` for now (#416):** it builds from its
+> own `legacy/frontend-web/Dockerfile`, takes `EXPO_PUBLIC_API_V2_URL`, and has no such
+> guard; neither variable above is needed on it. It also takes `MAINTENANCE_MODE` (PR #418): on
+> for `true`, `True` or `1`, anything else or unset is off. When on, every route shows the
+> maintenance screen and makes no api request. It is baked in at build time, so a change rebuilds
+> and redeploys the service and takes effect only when that deployment is live; a tab that
+> already loaded the app keeps its build until reloaded (`legacy/frontend-web/README.md`). Set it
+> as a **service variable** of the legacy web service, never a shared variable: `backend`'s
+> `MAINTENANCE_MODE` is a different switch, turned off at a different time. **The Railway
+> variable is `MAINTENANCE_MODE`, and the value is `true` with no quotes.** An
+> `EXPO_PUBLIC_MAINTENANCE_MODE` set on the service has no effect: only the `MAINTENANCE_MODE`
+> build argument reaches the build, and the Dockerfile's `ENV` line sets the `EXPO_PUBLIC_` name
+> from it (`legacy/frontend-web/Dockerfile:18,30`). A quoted `"true"` is not an on-value.
+> The app's staging defaults (`DEFAULT_API_URL`, `DEFAULT_AUTH_URL`) serve local
+> `expo start`/`expo export` only, never an image. The `apps/frontend` web app signs in at
+> `EXPO_PUBLIC_AUTH_URL` (spec 300).
 >
 > **`apps/*/railway.toml` are not read by Railway here.** This project configures
 > deployment through the dashboard with a Dockerfile path (confirmed by the operator,
@@ -91,6 +177,18 @@ migration runbook were both proven in real releases on 2026-08-02.
   root directory = repo root, dockerfile build from `apps/api/Dockerfile`,
   healthcheck `/api/health` with a 300s timeout, restart `ON_FAILURE` up to 3 times.
   `apps/api/railway.toml` records those same values in git.
+  > **Superseded 2026-11-21 (marker; the full reconciliation is pending):** `backend` did **not**
+  > auto-deploy on the 2026-11-21 push to `main`; the owner deployed it by hand. The cause is
+  > open. See [`docs/cutover/release-record.md`](docs/cutover/release-record.md), "the production
+  > window, as run".
+  The production `auth` service deploys from `develop` today (owner's statement, 2026-11-21),
+  and from `main` after the cutover window's step 16 switches it.
+  > **Superseded 2026-11-21 (marker; the full reconciliation is pending):** as of 2026-11-21,
+  > production `auth`, `mcp` and `whatsapp` deploy from `main`: the owner's statement for `auth`;
+  > for `mcp` and `whatsapp` inferred from their deployments of the promoted commit at 11:22:47Z,
+  > not confirmed. When the sources changed is not established. See
+  > [`docs/cutover/release-record.md`](docs/cutover/release-record.md), "the production window,
+  > as run".
 - **Promotion is a fast-forward, nothing else.** `main` is moved to `develop`'s
   tip with `--ff-only` — no merge commits, no cherry-picks, so `main` is always
   an exact prefix of `develop`'s history.
@@ -115,6 +213,14 @@ migration runbook were both proven in real releases on 2026-08-02.
    force-push `main`.
 
 5. **Watch the Railway auto-deploy** until the new deployment is live.
+   > **Superseded 2026-11-21 (marker; the full reconciliation is pending):** after the
+   > fast-forward push to `main` on 2026-11-21, Railway posted no status for any service for
+   > about five minutes, and `backend` got no deployment at all until it was deployed by hand from
+   > the dashboard; what started the other services' deployments at 11:22:47Z is not established.
+   > After a push to `main`, if Railway posts nothing for `backend` within a minute, deploy it
+   > manually at the pushed commit and check the deployed commit. See
+   > [`docs/cutover/release-record.md`](docs/cutover/release-record.md), "the production window,
+   > as run".
    `/api/health` is a real deploy gate: it returns 200 only when the database
    answers `SELECT 1` (within 2s) and 503 otherwise, so a deploy with a broken
    `DATABASE_URL` fails its healthcheck instead of going live broken.
@@ -283,7 +389,7 @@ Order proven for migration `0003` on 2026-08-02:
      steps: `grant-admin.ts <email>` shows the account (id, email, created_at,
      email_verified, role) and grants nothing; `grant-admin.ts <email> --confirm
      <id>` grants exactly that account. It never creates an account or touches a
-     password, and it refuses the system domain. A new admin signs up first; a
+     password, and it never grants to a system- or noreply-domain address (`--revoke` demotes any account). A new admin signs up first; a
      warning on a recent or unverified account means: confirm the person out of
      band before `--confirm`. There is no `ADMIN_EMAILS` on `apps/auth` (spec
      H-7): the role in the auth database is the only admin truth.
@@ -319,11 +425,260 @@ migration that would run before the rollback deadline. The contract PR is the fi
 SQL is checked in review to contain **only** those drops (the three columns and `tokens`), and
 nothing else.
 
+## The API key release (#441)
+
+One release, done once per environment: staging when the PR merges to `develop`, production at
+the promotion that carries it. `POST /api/v1/chat/completions` stops comparing against the
+static secret on `backend` and takes an `api` service key, one per client (the leaderboard's
+harness is the first client), verified at apps/auth on every request. The same release adds
+the service-wide per-IP cap on `backend` (`API_IP_RATE_LIMIT_PER_MINUTE`, default 600). It is a hard switch: no period accepts both. No migration (`auth.apikey` exists since
+`0001`). The operator's procedure for the keys is
+`docs/cutover/service-keys-runbook.md`, section "The `api` key"; the order of this
+release is here.
+
+**Why the keys come first.** `backend` and auth both watch `packages/**`, and this change
+touches `packages/auth`, so one merge deploys both. From the moment the new `backend` is live
+the old secret is dead, and there is no moment in between in which to issue keys.
+
+1. **Precondition, before the merge: issue the keys.** From a checkout of the release commit, in
+   an off-Railway shell that reaches that environment's auth database, from `apps/auth/`, with
+   apps/auth's env for that environment and `ENVIRONMENT` exported as the service has it:
+
+   ```bash
+   pnpm exec tsx scripts/service-keys.ts create-service api      # then again with --confirm api
+   pnpm exec tsx scripts/service-keys.ts create-key api --rate-max 300 --rate-window 60 --daily 50000 \
+     --name "<client and date>" --client-id <client id>          # then again with --confirm <user id>
+   ```
+
+   One `create-key` per client; the script refuses a second live key for one client id. **The
+   leaderboard's key takes `--client-id leaderboard`**: its threads then keep `source`
+   `leaderboard`, as before the release. Like every client it gets a system user of its own
+   (`client:leaderboard`) on its first request; the threads written before the release stay
+   under the old `leaderboard` system user, so the leaderboard's history has two owners and one
+   source. Any other client id starts its own source and its own system user. Check the script's database and `ENVIRONMENT` lines before each
+   `--confirm`. The auth service's Railway shell cannot do this yet: it runs the deployed code,
+   whose script does not know the service. The rows are inert until the merge.
+2. **Hand each key to its client's operator** (the runbook's handoff), and tell them to keep
+   using the old secret until told to switch. The new key does not work yet.
+3. **Schedule the merge when no run is in flight**, and tell the clients' operators the time. A
+   run in flight at the switch gets 401 until its key is swapped.
+4. **Merge** (staging) or **promote** (production, the standard checklist above). Watch **both**
+   `backend` and auth reach a live deployment at the release commit. Railway builds them
+   independently and nothing fixes their order:
+   - new auth first: nothing changes for a caller until the new `backend` is live;
+   - new `backend` first: every keyed request to the endpoint is 503 `auth_unavailable` until the
+     new auth is live (the old auth answers 400 to the `api` permission set). Nothing is
+     persisted, no model is called, and an OpenAI client retries. If the auth deploy fails its
+     healthcheck the 503 lasts until that is fixed;
+   - `mcp-complete` is unaffected in either order.
+5. **Only when both are live, tell the clients' operators to switch** to the new key.
+   *Production, 2026-12-02: both were live (auth before api); that the leaderboard's operator
+   was told to switch is not confirmed, so this stays open.*
+6. **Check:** `curl -fsS https://<api domain>/api/v1/chat/completions` (the GET health check)
+   answers 200; a POST with no key answers 401 `invalid_api_key`; a POST with a new key is
+   served. On staging, run the staging check of the spec (one multiple-choice and one long-form
+   question, a burst past the key's window, a revoked key) and record it in the review, with no
+   key in the record. **Also on staging, one streamed chat turn through the middleware:** as a
+   signed-in user, `POST /api/v2/threads/<id>/chat` and watch the response arrive as
+   `text/event-stream` with its heartbeats and text incrementally, not in one piece at the end
+   (the per-IP middleware now sits in front of the product's main route, and no test drives a
+   stream through a real server with it). **Production's keys are issued only after staging's
+   run.**
+
+   > **Recorded, 2026-12-02** (details in `codev/reviews/441-leaderboard-endpoint-api-v1-ch.md`,
+   > "Verify phase" and "Production release"). Staging, on `develop` `22ebe3e3`: the streamed
+   > chat turn (200, `text/event-stream`, arriving incrementally), the per-IP cap (429 after 600
+   > in a minute) and the burst past the key's window (429 `rate_limit_exceeded` with
+   > `Retry-After`) were run; the revoked key was **not** run, and multiple-choice and long-form
+   > questions were not distinguished. Production was released the same day; after it, the GET
+   > health check answered 200 and a POST with no key 401 `invalid_api_key`. A POST with
+   > production's new key: **the owner states a real call with it succeeded** (after the release,
+   > 2026-12-02; not measured by an architect). The revoked-key check is still open, accepted open
+   > by the owner at the release (step 10).
+7. **Owner:** delete `LEADERBOARD_API_KEY` from the Railway variables of `backend`, **in this environment only**,
+   and only once its release is settled. After staging's release, production's variable **stays
+   set**: production still runs the old code, which needs it, until production's own release.
+   The new code does not read it; until it is deleted it is ignored and does not stop boot.
+   *Production, 2026-12-02: the owner states the variable was deleted from production's
+   `backend` after the release. A rollback now needs it set again first (Rollback, below).*
+8. **Owner:** register the `ansari_api_` secret-scanning pattern (the runbook's "Secret
+   scanning" table). *Still open after production's release (2026-12-02).*
+9. **The per-IP cap needs no action at the default.** `API_IP_RATE_LIMIT_PER_MINUTE` is unset
+   on `backend` and reads as 600. Set it only to change the number, and keep it above the
+   largest per-minute window of any `api` key. After the release, check that
+   `curl -fsS https://<api domain>/api/health` still answers 200 on repeated calls, and that a
+   signed-in web session is unaffected.
+10. **Owner, before production:** the per-IP cap now rests on the edge giving distinct
+    `X-Real-IP` values to distinct clients for **every** unauthenticated request, where before
+    only the four sign-in limits did. `docs/cutover/edge-check.md` still marks the two-client
+    distinctness check as owed (it needs a second network). Close that row, or record here
+    that it is accepted open, before production's release.
+
+    > **Accepted open, 2026-12-02.** The owner released production with the two-client
+    > distinctness check (#439) and the revoked-key check (step 6) **accepted open**: the owner's
+    > word was "let's release". Both are still open after the release.
+
+**If step 1 was skipped,** every request to the endpoint is 401 `invalid_api_key` from the moment the
+new `backend` is live. Nothing is served and nothing is corrupted. Issue the keys the ordinary
+way (now possible in the auth service's Railway shell) and hand them over; the endpoint is
+closed to its clients until then. The old secret cannot be brought back without rolling the
+release back.
+
+**Rollback** is the ordinary redeploy of the previous `backend` (below), while its variable is
+still set: the previous code compares against the static secret again, so do step 7 only once
+the release is settled. **Production, from 2026-12-02, the variable is deleted** (step 7, owner's
+statement): redeploying the previous `backend` as it stands would answer every request to the
+endpoint with 503 `not_configured`. Set step 7's variable on `backend` again first, then
+redeploy. Its value is a static secret that the client also holds. If the old value was not
+kept, generate a new one of at least 32 characters and hand it to the client's operator. A
+client already using its `ansari_api_` key gets 401 from the previous `backend` until it has
+that static secret again, so a rollback is an outage for that client until its operator acts.
+Never set the variable to the client's `ansari_api_` key. The `api` rows in the auth database stay and are inert under the
+old code. The middleware goes with the code: the previous `backend` has no service-wide cap.
+
+**Later contract changes to the verify answers ship in two releases.** `backend` accepts only
+the exact answer shapes it knows, and the two services deploy independently, so a field added
+to any verify answer on auth turns every `mcp-complete` and chat-completions request into 503 until
+`backend` knows it: `backend` accepting the new shape first, then auth sending it.
+
+## The better-auth upgrade release (#467)
+
+One release, done once per environment: staging when the PR merges to `develop`, production at
+the promotion that carries it. `better-auth`, `@better-auth/expo` and `@better-auth/api-key` move
+from 1.7.7 to 1.7.29, and Better Auth's router stops answering the routes no Ansari client calls.
+**No migration** (`drizzle-kit generate` finds nothing; `DEPLOYED_THROUGH` and
+`AUTH_DEPLOYED_THROUGH` do not move), **no new env var, no key to issue.** auth carries the change;
+`backend` redeploys too, because it watches `packages/**`, though its code does not change.
+
+**Routes refused by this release** (each answers an empty 404): `/account-info`, `/callback/*`,
+`/delete-user`, `/delete-user/callback`, `/error`, `/expo-authorization-proxy`,
+`/get-access-token`, `/link-social`, `/list-accounts`, `/list-sessions`, `/ok`, `/refresh-token`,
+`/reset-password/*` (the bare `POST /reset-password` stays), `/revoke-other-sessions`,
+`/revoke-session`, `/revoke-sessions`, `/send-verification-email`, `/sign-in/social`,
+`/unlink-account`, `/update-session`, `/verify-email`, `/verify-password`, all under Better Auth's
+base path. Social sign-in (#466) opens `/sign-in/social` again, and only it: `/callback/*` and
+`/error` stay refused.
+
+1. **Merge** (staging) or **promote** (production, the standard checklist above). Watch auth and
+   `backend` reach a live deployment at the release commit; their order does not matter.
+2. **Check**, on the new version, and record what was run, by whom and the result in
+   `codev/reviews/467-upgrade-better-auth-to-the-lat.md`:
+   - the released mobile app signs in, refreshes and resets a password (through `backend`'s
+     `/v2/users` layer);
+   - the web app signs in, signs up, resets a password, signs out and deletes an account;
+   - `curl -fsS https://<auth domain>/api/auth/jwks` answers 200 with a key, and a signed-in
+     request to `backend` is served;
+   - an API-key request to `/v1/chat/completions` and an MCP request to `/v2/mcp-complete` are
+     verified;
+   - an admin request is authorized;
+   - a refused route answers an empty 404: `GET /ok`, under the same base path as the JWKS.
+   On production, run the same checks where they are safe there (no account deletion except a
+   test account's).
+
+**Rollback:** revert the merge commit (or redeploy auth's and `backend`'s previous deployments,
+below). There is no data change to undo: the schema is the same at both versions, and the
+refused routes come back with the previous code.
+
+## The Google and Apple sign-in release (#466)
+
+Sign-in with Google and Apple on the web, iOS and Android, and disconnecting Apple when an
+account is deleted. **No migration** (the `auth.account` table already had the provider
+columns; `DEPLOYED_THROUGH` and `AUTH_DEPLOYED_THROUGH` do not move). The owner's setup (the
+Google clients, the Apple Services ID, the private relay and the Sign in with Apple key) and
+every variable are in `docs/social-sign-in-runbook.md`. All of it is optional, per provider
+and per environment: with no ids set, nothing changes.
+
+The Google sign-in library (`react-native-nitro-google-signin` 2.3.1) asks only for React Native
+≥ 0.76, but its compatibility matrix (`compatibility.json`) lists versions up to 0.87, for 2.0.x,
+with no row for 2.3.x; this app runs 0.88.1, an untested pairing. **No native build of this
+work has been run** (the PR merged without one, by the owner's decision of 2026-12-15). **Before
+the first store build, or any binary carrying the new native modules**, three development builds
+must pass, on EAS or locally: Android; iPhone with `EXPO_PUBLIC_GOOGLE_IOS_CLIENT_ID` and
+`EXPO_PUBLIC_APPLE_SIGN_IN=true`; iPhone with neither set. Record their results in
+`codev/reviews/466-google-and-apple-sign-in-end-t.md`. A failed build stops the release. An Expo or
+Google-library upgrade must pass the same three builds again.
+
+**The order, once per environment** (staging when the PR merges to `develop`, production at the
+promotion that carries it):
+
+1. **apps/auth.** It deploys with the code and is inert until its ids are set. Set the five
+   sign-in variables (and the three Apple key variables where Apple is offered), redeploy, and
+   read the boot log (the runbook says what each warning means).
+2. **The web build.** Set `EXPO_PUBLIC_GOOGLE_WEB_CLIENT_ID` and `EXPO_PUBLIC_APPLE_SERVICES_ID`
+   on the web service, and redeploy it (the values are baked in at build time).
+3. **The store builds.** Set the four `EXPO_PUBLIC_*` sign-in variables in the EAS environment
+   (`docs/social-sign-in-runbook.md`, section 3), then build. The iOS
+   build ships Google and Apple together, never Google alone. **The new native modules change the
+   `fingerprint` runtime version**: binaries released before this build stop receiving
+   over-the-air updates built from it onward, whatever those updates contain. Ship the builds
+   first.
+
+**Checks on staging, before the production promotion** (recorded in a follow-up record PR, as
+#464 did for #441):
+
+- **First, the `azp` record (O7).** The first real Google sign-in on the web, on an iPhone and
+  on Android each writes one role line in apps/auth's log (`X-Ansari-Client`, the role of `aud`
+  and the role of `azp`; never a token, an email or a client id). Copy the three lines into the
+  review. **If a platform's token has no `azp`**, or its roles differ from the spec's
+  Assumptions table, **stop**: the `azp` setting goes back to the owner before production.
+- **The web matrix:** Google and Apple on desktop Chrome, Safari and Firefox, and on mobile
+  Safari and Chrome. Record the `Content-Type` each platform really sends (apps/auth's log, one
+  request per platform). Also record what Apple JS returns when Cancel is pressed inside its
+  popup, and whether Apple ever navigates the popup to `/auth/apple`.
+- **Google's web button, accepted by the owner (O8):** screenshots of Google's rendered button,
+  light and dark, desktop and mobile. The web release waits for the owner's acceptance.
+- **Real devices:**
+  - iPhone, Apple: a new account, with the name stored; a returning sign-in; "Hide My Email";
+    a cancel;
+  - iPhone, Google: the system sheet, then signed in;
+  - Android, Google: on a build signed with the real key, and once from a **Play internal-track
+    install** (a missing Play App Signing client looks exactly like a dismissed sheet);
+  - sign out, then Google again: the account chooser appears;
+  - with the ids unset: no provider button, and email works as today.
+- **Deletion with Apple (O9),** on a real iPhone: make a test account with Apple, delete it in
+  the app, and confirm that Ansari is gone from the Apple ID's Sign in with Apple list
+  (Settings → the Apple ID → Sign-In & Security → Sign in with Apple). Then the same on the web.
+- **Guideline 4.8 (O10):** the owner reads 4.8 on the live App Store Review Guidelines page
+  before the iOS submission.
+
+**Rollback:** unset the provider variables on apps/auth (each provider goes back to off at the
+next boot; sign-in is email only) and redeploy, or revert the merge commit. There is no data
+change to undo: accounts made with Google or Apple keep their rows and can set a password
+through the reset email. A store build cannot be rolled back; unset the server's ids to turn
+its buttons into the "couldn't sign in" line.
+
+## The interface language release (#499, stage 2 onward)
+
+The app resolves its interface language at start and saves the reader's choice on the device.
+**No migration, no server change and no new variable.** Production still offers English only:
+a language is offered by a later commit that clears its review (`apps/frontend/locales/offered.json`).
+
+**From this release on, shipping the app needs a store build first.** It adds a native module,
+`expo-localization`, and its config plugin. That changes the `fingerprint` runtime version, so
+binaries released before it stop receiving over-the-air updates built from it onward (see
+*Native builds and updates* below). Ship the builds first. The module is loaded with `import()`,
+so JavaScript that reaches a binary without it starts in English instead of crashing.
+
+**Drafts are shown only off production**, with nothing to set: a development bundle, a build on the
+`development` or `preview` update channel, the staging web app (built against the staging API) or
+a localhost dev server lists every language with a catalogue. A production build or a
+production web image never does.
+
+**Rollback:** revert the merge commit and ship a store build. A saved choice stays on the device
+(`ansari-language`) and is ignored by an older build.
+
 ## Rollback
 
 - **Code:** Railway dashboard → `backend` service → Deployments → select the
   previous good deployment → **Redeploy**. No git operation required. Re-run
-  the health checks on both domains afterwards. Follow up by reverting the
+  the health checks on both domains afterwards. **Production, a deployment before #441
+  (`3b77c3a8` or earlier):** set the variable that step 7 of "The API key release (#441)" deleted
+  on 2026-12-02 on `backend` again first; without it the old endpoint answers 503 `not_configured`.
+  Its value is a static secret that the client also holds. If the old value was not kept,
+  generate a new one of at least 32 characters and hand it to the client's operator. A client
+  already using its `ansari_api_` key gets 401 from the previous `backend` until it has that
+  static secret again, so the rollback is an outage for that client until its operator acts.
+  Never set the variable to the client's `ansari_api_` key. Follow up by reverting the
   offending change on `develop` through the normal PR flow — never by
   force-pushing `main`.
 - **Within 24 hours of the Better Auth cutover:** follow
@@ -353,6 +708,7 @@ it goes green only when the publish finishes, and fails if the publish fails.
 |---|---|---|---|
 | `development` | dev-client build, internal distribution | `development` | `development` |
 | `preview` | release build, internal distribution | `preview` | `preview` |
+| `preview-simulator` | `preview` for the iOS Simulator (an `.app` to install with `xcrun simctl`/`idb`, not a device build); Android as `preview` | `preview` | `preview` |
 | `production-internal` | production build, internal distribution | `production` | `production` |
 | `production` | store build; build number auto-increments | `production` | `production` |
 
@@ -368,7 +724,9 @@ channel also names the EAS environment and the GitHub Environment.
   matches the commit it was published from. After any native change (a
   dependency with native code, a config plugin, `app.json` native fields), ship
   a new build first; an update alone reaches no one. The fingerprint contract
-  is tracked in #267.
+  is tracked in #267. An Expo SDK upgrade is always such a change: SDK 57 → 58
+  changed both the iOS and the Android fingerprint (#428), so an update built
+  on the new SDK never reaches a binary built on the old one.
 - **Concurrent dispatches queue, they never cancel** (`queue: max`, so every
   pending run is kept). **Build** serializes the *dispatch* per
   profile/platform pair, not the EAS build. The dispatcher does not wait, so
@@ -376,27 +734,19 @@ channel also names the EAS environment and the GitHub Environment.
   serializes per channel (all platforms) and waits for each EAS run, so
   updates to a channel publish in dispatch order.
 
-**Token and Environments (prerequisite, not yet done).** No `EXPO_TOKEN`
-exists yet, and neither do the three Environments (the repo's existing
-Environments are Railway's). Do these steps **in this order**:
+**Token and Environments.** The Expo token is stored once, as the
+repository-level Actions secret `EXPO_TOKEN`. Each job names a GitHub
+Environment (the table above for a build, the channel for an update), but the
+Environments hold no token of their own: `secrets.EXPO_TOKEN` resolves to the
+repository secret in all of them. The two dispatchers are the only place the
+token is used.
 
-1. **Create the GitHub Environments** `development`, `preview` and
-   `production`. Each gets a **deployment branch policy that allows only
-   `develop`**. `production` also gets **required reviewers**, so every
-   production build or update waits for a human approval.
-2. **Only then add the token.** Create an Expo **robot** access token with
-   access to the `ansari-project` / `ansari-chat` EAS project, and store it as
-   the `EXPO_TOKEN` secret in each of the three Environments.
-3. **Only then dispatch.** A dispatch that names an Environment which does not
-   exist yet auto-creates it **unprotected**, with no branch policy and no
-   reviewer. Dispatching before step 1 would therefore create exactly the
-   hole this setup closes.
-
-The branch policy is what makes the reviewer meaningful. A `workflow_dispatch`
-runs the *selected branch's own copy* of the workflow. Without a branch
-restriction, anyone who can push a branch can edit the dispatcher there,
-dispatch it against the `development` environment (no reviewer), and send the
-same token to `eas` with a production profile or channel. The production
-reviewer would never be asked. Restricting every Environment to `develop`
-means only reviewed workflow code ever receives the token. The dispatchers are
-the only place the token is used.
+**Nothing gates a dispatch.** As of 2026-12-18, only `preview` exists of the
+three Environments (the repo's others are Railway's). The first EAS Build
+dispatch created it, with no protection rules and no branch policy.
+`development` and `production` do not exist yet; the first dispatch that names
+one creates it, equally unprotected. No run waits for an approval,
+`production` included. A `workflow_dispatch` runs the *selected
+branch's own copy* of the workflow, so anyone who can push a branch and
+dispatch a workflow can use the token with any profile or channel,
+`production` included.

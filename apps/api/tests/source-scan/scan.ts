@@ -1,6 +1,10 @@
 // Source scans for spec 300 (plan phase 9): the legacy auth model is gone from
 // runtime code and stays gone. The scanner reads code through the TypeScript
 // parser, so comments never count: a column named in a comment is not a query.
+//
+// Scans 6 and 7 are not here (issue #458): they read every app or every tracked
+// file, so they live in apps/repo-scans, whose test task is never cached. A
+// scan belongs here only if every file it reads is an input in ../../turbo.json.
 import { readdirSync, readFileSync, statSync } from 'node:fs';
 import path from 'node:path';
 import ts from 'typescript';
@@ -9,12 +13,15 @@ export const REPO_ROOT = path.resolve(__dirname, '../../../..');
 
 const SOURCE_FILE = /\.(ts|tsx|js|mjs|cjs)$/;
 
-/** Every source file under `dir` (repo-relative), skipping build output and dependencies. */
+/** A repo-relative path with `/` separators, whatever the platform's separator is. */
+export const repoPath = (...segments: string[]): string => path.join(...segments).split(path.sep).join('/');
+
+/** Every source file under `dir` (repo-relative), skipping build output and dependencies. Its twin is in apps/repo-scans/tests/scan.ts: change both. */
 export function sourceFiles(dir: string): string[] {
   const abs = path.join(REPO_ROOT, dir);
   return readdirSync(abs).flatMap((name) => {
     if (name === 'node_modules' || name === 'dist' || name.startsWith('.next')) return [];
-    const rel = path.join(dir, name);
+    const rel = repoPath(dir, name);
     if (statSync(path.join(REPO_ROOT, rel)).isDirectory()) return sourceFiles(rel);
     return SOURCE_FILE.test(name) ? [rel] : [];
   });
@@ -143,4 +150,60 @@ export function removedHopHits(source: string): string[] {
 /** The same patterns over plain text, comments included (config files, Dockerfiles). */
 export function removedHopTextHits(text: string): string[] {
   return text.split('\n').filter((line) => REMOVED_HOP.some((re) => re.test(line)));
+}
+
+// ── Scan 5: apps/api has no WhatsApp-specific code (spec 329), as narrowed by spec 360 ──
+
+/**
+ * Spec 329's invariant: apps/api serves a WhatsApp user exactly as a web user,
+ * so the exchange token passes `requireUser` unchanged and the core backend
+ * carries no WhatsApp-aware code. The scope is apps/api's runtime source
+ * (`src/`, `lib/`); its tests are outside it, since the contract test names
+ * `registered_via = 'whatsapp'`. Comments count: a branch planned in a comment
+ * is WhatsApp code in waiting.
+ *
+ * SUPERSEDED IN PART by spec 360 (non-streaming WhatsApp answer endpoint).
+ * Spec 360 deliberately breaks the "no WhatsApp code" rule for one reason: the
+ * WhatsApp answer must be formatted by the model from the first token (WhatsApp
+ * markup, chunking, citations), which is intrinsic to generation and cannot be
+ * layered on afterward without re-streaming. Spec 360 therefore introduces a
+ * WhatsApp-specific system prompt + response schema and a dedicated
+ * non-streaming endpoint — but the facilitator CORE stays source-agnostic: the
+ * route passes the WhatsApp prompt/schema through a generic `output` option, so
+ * `lib/facilitator/agent.ts` and `lib/ai/gemini-client.ts` carry no WhatsApp
+ * identifier. Only the prompt file and the route are the sanctioned exception;
+ * the guard still protects the rest of apps/api (including the facilitator
+ * core), so any OTHER WhatsApp-aware line fails the build. The allow-list below
+ * is exhaustive and each entry cites spec 360.
+ */
+export const WHATSAPP_SCAN_DIRS = ['apps/api/src/', 'apps/api/lib/'] as const;
+
+/**
+ * Files where spec 360 sanctions WhatsApp-specific code. Each is a deliberate,
+ * reviewed exception to spec 329's invariant (see the block comment above).
+ * Keep this list minimal: a new entry needs a spec that justifies it.
+ */
+export const WHATSAPP_SCAN_ALLOWLIST: ReadonlySet<string> = new Set([
+  'apps/api/lib/ai/prompts/facilitator-whatsapp.ts', // spec 360: WhatsApp system prompt + response schema
+  'apps/api/src/app/api/v2/chat/complete/route.ts', // spec 360: non-streaming endpoint
+]);
+
+const WHATSAPP = /whatsapp/i;
+
+export function isInWhatsappScanScope(rel: string): boolean {
+  const posix = rel.split(path.sep).join('/');
+  return WHATSAPP_SCAN_DIRS.some((dir) => posix.startsWith(dir));
+}
+
+/** Every in-scope line naming WhatsApp (any case), by file; out-of-scope and allow-listed files are skipped. */
+export function whatsappHits(files: readonly { path: string; source: string }[]): Record<string, string[]> {
+  const hits: Record<string, string[]> = {};
+  for (const file of files) {
+    const posix = file.path.split(path.sep).join('/');
+    if (!isInWhatsappScanScope(file.path)) continue;
+    if (WHATSAPP_SCAN_ALLOWLIST.has(posix)) continue;
+    const found = file.source.split('\n').filter((line) => WHATSAPP.test(line));
+    if (found.length > 0) hits[file.path] = found;
+  }
+  return hits;
 }

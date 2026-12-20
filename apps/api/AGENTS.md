@@ -46,6 +46,7 @@ database; generate + migrate.
 - `lib/ai/prompts/facilitator.ts` — the system prompt; changes need cited justification
 - `src/app/api/` — HTTP surface (`v2/*` product API, `v1/chat/completions` OpenAI-compat, `health`)
 - `tests/` — Vitest suites (`*.test.ts`); the full suite runs without external services
+- Not here: the model evaluation harness is its own package, `apps/eval/` (`apps/eval/README.md`). It loads `lib/` and `db/` through `@/` and is typechecked against them in the `eval` CI job; nothing in this app may import it
 
 ## Conventions
 
@@ -53,7 +54,11 @@ database; generate + migrate.
   documented in `docs/self-hosting.md` if read directly) AND in `.env.example`.
 - Fail fast; no silent fallbacks. Tool-call failures go through
   `lib/tools/resilience.ts` and degrade gracefully.
-- No user content in logs or Sentry.
+- No user content in logs or Sentry. Every log line and Sentry event goes through
+  `lib/report/` (`report`, `logLine`, `diagnostic`); a 5xx answer is built by
+  `failureAnswer`, and a route handler is exported through `withReporting`. A
+  direct `console.*` or `Sentry.capture*` call fails
+  `tests/source-scan/reporting-scan.test.ts`.
 - Tests accompany every behavior change; suite must stay green with only the
   dummy env in `.env.ci`.
 - Stage files explicitly in commits (no `git add -A`).

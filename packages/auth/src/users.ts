@@ -1,14 +1,16 @@
 // Direct reads and operator writes on `auth.users` that are not better-auth
-// endpoints: apps/auth's account endpoints, its boot assertion, and the
-// operator scripts (grant-admin, ban-user). The admin plugin's HTTP surface is
-// blocked (spec 300), so roles and bans are set here, out of band.
+// endpoints: apps/auth's account endpoints and the operator scripts
+// (grant-admin, ban-user). apps/auth's only boot check is `assertSchema`
+// (apps/auth `src/boot.ts`, spec 329), which reads the schema, not users. The
+// admin plugin's HTTP surface is blocked (spec 300), so roles and bans are set
+// here, out of band.
 //
 // Emails are matched normalized, the way better-auth stores them.
 import { and, asc, eq, gt } from 'drizzle-orm';
 
 import type { Db } from './db';
 import { normalizeEmail } from './reserved';
-import { session, users } from './schema';
+import { account, session, users } from './schema';
 
 export const ADMIN_ROLE = 'admin';
 /** The admin plugin's default role. */
@@ -27,6 +29,20 @@ export async function findUserByEmail(db: Db, email: string): Promise<UserRecord
     .from(users)
     .where(eq(users.email, normalizeEmail(email)));
   return user;
+}
+
+/**
+ * The provider's account id (`account_id`, the provider's `sub`) on user
+ * `userId`'s own account row for `providerId`, or null. It reads only that
+ * user's rows (#466, S10: no answer may say whose some other identity is).
+ */
+export async function findProviderAccountId(db: Db, userId: string, providerId: string): Promise<string | null> {
+  const [row] = await db
+    .select({ accountId: account.accountId })
+    .from(account)
+    .where(and(eq(account.userId, userId), eq(account.providerId, providerId)))
+    .limit(1);
+  return row?.accountId ?? null;
 }
 
 /**

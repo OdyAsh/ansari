@@ -8,17 +8,26 @@ import { createDb, getEnv } from '@ansari/auth';
 
 import { initSentry } from './alerts';
 import { createApp, createServiceAuth } from './app';
+import { assertSchema } from './boot';
+import { createServerErrorReporter } from './server-errors';
 
 const env = getEnv();
-initSentry(env.SENTRY_DSN, env.NODE_ENV);
+initSentry(env.SENTRY_DSN, env.ENVIRONMENT);
 
 // No admin check at boot (owner amendment 2026-10-17): admin is the role in
 // auth.users alone, granted by scripts/grant-admin.ts, and the window audits it
-// (05-audit-admins-auth.sql), so a stale list can never stop sign-in.
+// (05-audit-admins-auth.sql), so a stale list can never stop sign-in. The one
+// boot check is the schema (boot.ts), and it stops the service only when a
+// migration is definitely missing.
 const db = createDb();
 
-const auth = createServiceAuth(db);
+// One floored reporter for the whole service (#470): the routes get it through
+// createApp, and the social providers' key caches through createServiceAuth.
+const reportServerError = createServerErrorReporter();
+const auth = createServiceAuth(db, { reportServerError });
 
-createApp({ auth, db }).listen(env.PORT, () => {
+if (!(await assertSchema(db))) process.exit(1);
+
+createApp({ auth, db }, { reportServerError }).listen(env.PORT, () => {
   console.log(`auth service listening on port ${env.PORT}`);
 });

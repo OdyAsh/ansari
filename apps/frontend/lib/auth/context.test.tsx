@@ -38,7 +38,23 @@ vi.mock('@/lib/auth/delete-account', async (importActual) => {
   return { deleteAccountRequest };
 });
 
+// Google's remembered account (#466): cleared on sign-out only.
+const clearGoogleAccount = vi.hoisted(() => vi.fn(async () => {}));
+vi.mock('@/lib/auth/providers/google', () => ({ clearGoogleAccount }));
+
+// The interface language is saved on the device (#499): an in-memory store.
+const languageStorage = vi.hoisted(() => new Map<string, string>());
+vi.mock('@react-native-async-storage/async-storage', () => ({
+  default: {
+    getItem: async (key: string) => languageStorage.get(key) ?? null,
+    setItem: async (key: string, value: string) => void languageStorage.set(key, value),
+    removeItem: async (key: string) => void languageStorage.delete(key),
+  },
+}));
+
 import * as store from '@/lib/auth/store';
+import { i18n } from '@/lib/i18n';
+import { LANGUAGE_KEY, saveLanguage } from '@/lib/i18n/store';
 import { AuthError } from '@/lib/auth/api';
 import { handleUnauthorized } from '@/lib/api/auth-bridge';
 import { AuthProvider, useAuth } from '@/lib/auth/context';
@@ -908,3 +924,121 @@ describe('AuthProvider defers the guest on a public page', () => {
   });
 });
 
+
+describe("sign-out clears Google's remembered account (#466)", () => {
+  async function mountSignedIn() {
+    loadSessionMock.mockResolvedValueOnce({
+      accessToken: 'jwt',
+      sessionToken: 'live-session',
+      firstName: 'Real',
+      lastName: 'User',
+      isGuest: false,
+    });
+    await mount();
+  }
+
+  it('an explicit sign-out asks the Google SDK to forget its account', async () => {
+    await mountSignedIn();
+    await act(async () => {
+      await authApi.logout();
+    });
+    expect(clearGoogleAccount).toHaveBeenCalledTimes(1);
+    expect(signOut).toHaveBeenCalledWith('live-session');
+  });
+
+  it('a clearing that fails or hangs never holds up or breaks the sign-out', async () => {
+    await mountSignedIn();
+    clearGoogleAccount.mockImplementationOnce(() => new Promise<void>(() => {}));
+    await act(async () => {
+      await authApi.logout();
+    });
+    expect(clearSessionMock).toHaveBeenCalled();
+    await waitFor(() => expect(authApi.isGuest).toBe(true));
+  });
+
+  it('a session that ends with a 401 (refresh) does not call it', async () => {
+    await mountSignedIn();
+    mintJwt.mockRejectedValueOnce(new AuthError('Session ended.', 401, 'token'));
+    await act(async () => {
+      await handleUnauthorized();
+    });
+    expect(clearSessionMock).toHaveBeenCalled();
+    await waitFor(() => expect(authApi.isGuest).toBe(true));
+    expect(clearGoogleAccount).not.toHaveBeenCalled();
+  });
+});
+
+describe("account deletion clears Google's remembered account (#466)", () => {
+  async function mountSignedIn() {
+    loadSessionMock.mockResolvedValueOnce({
+      accessToken: 'jwt',
+      sessionToken: 'live-session',
+      firstName: 'Real',
+      lastName: 'User',
+      isGuest: false,
+    });
+    await mount();
+  }
+
+  it('a successful deletion asks the Google SDK to forget its account', async () => {
+    await mountSignedIn();
+    await act(async () => {
+      await authApi.deleteAccount();
+    });
+    expect(deleteAccountRequest).toHaveBeenCalledTimes(1);
+    expect(clearGoogleAccount).toHaveBeenCalledTimes(1);
+  });
+
+  it('a deletion that fails does not', async () => {
+    await mountSignedIn();
+    deleteAccountRequest.mockRejectedValueOnce(new Error('lost response'));
+    await act(async () => {
+      await authApi.deleteAccount().catch(() => {});
+    });
+    expect(clearGoogleAccount).not.toHaveBeenCalled();
+  });
+
+  it('freshAccountToken mints a JWT for the account', async () => {
+    await mountSignedIn();
+    let token = '';
+    await act(async () => {
+      token = await authApi.freshAccountToken();
+    });
+    expect(token).toBe('jwt-for-live-session');
+    expect(mintJwt).toHaveBeenCalledWith('live-session');
+  });
+});
+
+/** The interface language is the device's, not the account's (#499). */
+describe('the interface language across sign-in and sign-out', () => {
+  afterEach(async () => {
+    languageStorage.clear();
+    await i18n.changeLanguage('en');
+  });
+
+  it('sign-in and sign-out leave the saved language and the language in force untouched', async () => {
+    expect(await saveLanguage('ar')).toBe(true);
+    await i18n.changeLanguage('ar');
+    await mount();
+    await act(async () => {
+      await authApi.login('a@example.com', 'pw');
+    });
+    expect(languageStorage.get(LANGUAGE_KEY)).toBe('ar');
+    expect(i18n.language).toBe('ar');
+    await act(async () => {
+      await authApi.logout();
+    });
+    await waitFor(() => expect(authApi.isGuest).toBe(true));
+    expect(languageStorage.get(LANGUAGE_KEY)).toBe('ar');
+    expect(i18n.language).toBe('ar');
+  });
+
+  it('a guest session provisioned at first launch leaves them untouched too', async () => {
+    expect(await saveLanguage('ar')).toBe(true);
+    await i18n.changeLanguage('ar');
+    await mount();
+    expect(authApi.isGuest).toBe(true);
+    expect(languageStorage.get(LANGUAGE_KEY)).toBe('ar');
+    expect(i18n.language).toBe('ar');
+  });
+});

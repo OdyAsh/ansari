@@ -6,9 +6,9 @@ import {
   ScrollView,
   StyleSheet,
   Text,
-  TextInput,
   useWindowDimensions,
   View,
+  type TextInputInstance,
 } from 'react-native';
 import { Feather } from '@expo/vector-icons';
 import { useQueryClient } from '@tanstack/react-query';
@@ -72,11 +72,11 @@ import { PressableScale } from '@/components/PressableScale';
 import { ThinkingLine } from '@/components/ThinkingLine';
 import {
   getListConversationsQueryKey,
-  getListSuggestedQuestionsQueryKey,
   useCreateConversation,
   useListSuggestedQuestions,
 } from '@/lib/api';
 import { RADIUS, rounded } from '@/constants/radius';
+import { useT } from '@/lib/i18n';
 
 // The ask is a single move, so the thread must not arrive before the
 // paper has finished clearing. Conversation creation is usually faster
@@ -102,6 +102,7 @@ const PAN_X =
   Platform.OS === 'web' ? ({ touchAction: 'pan-x' } as object) : null;
 export default function HomeScreen() {
   const colors = useColors();
+  const t = useT();
   const screenLandmark = useScreenLandmark();
   // The home screen stays mounted beneath open conversations, so
   // "first prompt sent" state must not strand it: the ambient layer
@@ -152,8 +153,8 @@ export default function HomeScreen() {
   // width, which is what keeps the next one showing at the edge and the
   // shelf reading as something that continues.
   const shelfPad = {
-    paddingLeft: gutter,
-    paddingRight: gutter + 12,
+    paddingStart: gutter,
+    paddingEnd: gutter + 12,
   };
   const chipMax = { maxWidth: Math.min(260, screenWidth - gutter * 2 - 44) };
 
@@ -185,7 +186,7 @@ export default function HomeScreen() {
   // directly through its ref and also ask the keyboard library's native
   // module (provably alive on device — it animates the composer) to
   // resign the keyboard itself.
-  const inputRef = useRef<TextInput>(null);
+  const inputRef = useRef<TextInputInstance>(null);
   const closeKeyboard = () => {
     inputRef.current?.blur();
     if (Platform.OS !== 'web') {
@@ -230,6 +231,8 @@ export default function HomeScreen() {
   // How far the home screen has cleared itself for the ask (0 → 1).
   // Driven below, but declared here so the footer can ride it too.
   const heroGone = useSharedValue(0);
+  // The disclaimer's natural height: 15 (one line) until it is measured.
+  const footerHeight = useSharedValue(15);
   const footerCollapse = useAnimatedStyle(() => {
     // The disclaimer steps aside for the keyboard and, once a question
     // is on its way, clears with the rest of the empty-screen furniture.
@@ -238,11 +241,14 @@ export default function HomeScreen() {
     // would drop the composer by that much at the hand-off.
     // The keyboard term is native's alone, for the same reason the
     // emblem's is: on the web the shell has already made the room.
+    // Its height is MEASURED (#509 review): one line in English, two in
+    // several languages at phone width, and a fixed one-line height cut
+    // the rest off.
     const keyboard = nativeKeyboard ? kb.get() : 0;
     const away = Math.max(keyboard, heroGone.get());
     return {
       opacity: (1 - keyboard) * (1 - heroGone.get()),
-      height: 15 * (1 - away),
+      height: footerHeight.get() * (1 - away),
       marginTop: -12 * away,
     };
   });
@@ -405,9 +411,7 @@ export default function HomeScreen() {
     transform: [{ translateY: glide.get() * glideDistance }],
   }));
 
-  const suggestedQuery = useListSuggestedQuestions({
-    query: { queryKey: getListSuggestedQuestionsQueryKey() },
-  });
+  const suggestedQuery = useListSuggestedQuestions();
 
   const createConversation = useCreateConversation({
     mutation: {
@@ -433,10 +437,10 @@ export default function HomeScreen() {
         // still in hand, so asking again is one tap rather than a modal
         // to clear and a composer to refill.
         const question = variables.data.title ?? '';
-        toast.error("Couldn't start that question", {
-          detail: 'Check your connection and ask again.',
+        toast.error(t('home:startFailed'), {
+          detail: t('home:startFailedDetail'),
           action: question
-            ? { label: 'Try again', onPress: () => ask(question) }
+            ? { label: t('tryAgain'), onPress: () => ask(question) }
             : undefined,
         });
       },
@@ -521,11 +525,8 @@ export default function HomeScreen() {
       <View style={styles.flex} {...screenLandmark}>
         {Platform.OS === 'web' && (
           <Head>
-            <title>Ansari · Ask about the Qur&apos;an and Sunnah</title>
-            <meta
-              name="description"
-              content="Ask Ansari about the Qur'an and Sunnah. Every answer cites its sources, so you can open the original text and verify."
-            />
+            <title>{t('home:pageTitle')}</title>
+            <meta name="description" content={t('home:pageDescription')} />
           </Head>
         )}
         {/* Desktop keeps its navigation in the rail, which stays put
@@ -544,14 +545,14 @@ export default function HomeScreen() {
               // The disc stands on the same line as the first word of an
               // answer, so it takes the page's gutter rather than a
               // margin of its own.
-              { top: insets.top + CHROME_TOP, left: gutter, right: gutter },
+              { top: insets.top + CHROME_TOP, start: gutter, end: gutter },
               heroFade,
             ]}
             pointerEvents={asking ? 'none' : 'box-none'}
           >
             <GlassCircleButton
               onPress={openSidebarDrawer}
-              accessibilityLabel="Menu"
+              accessibilityLabel={t('menu')}
               testID="menu-button"
             >
               <Feather name="menu" size={19} color={colors.foreground} />
@@ -654,7 +655,7 @@ export default function HomeScreen() {
                     { color: colors.greetingInk },
                   ]}
                 >
-                  Welcome, seeker of knowledge
+                  {t('home:greeting')}
                 </Text>
               </Animated.View>
             </Pressable>
@@ -745,7 +746,7 @@ export default function HomeScreen() {
                   // for the thread's, and the thread's asks for a
                   // follow-up: matching the words here means the route
                   // change doesn't rewrite them.
-                  placeholder={asking ? 'Ask a follow-up…' : undefined}
+                  placeholder={asking ? t('chat:askFollowUp') : undefined}
                   // The empty page's one live control: the brass catches
                   // the light once, after the greeting has settled, and
                   // never again.
@@ -775,11 +776,19 @@ export default function HomeScreen() {
 
               {!desktop && (
                 <Animated.View style={[styles.footerWrap, footerCollapse]}>
-                  <Text
-                    style={[styles.footer, { color: colors.mutedForeground }]}
+                  {/* Laid out at its own height, whatever the wrapper's
+                      (absolute, full width), so it wraps and is measured. */}
+                  <View
+                    style={styles.footerMeasure}
+                    onLayout={(e) => footerHeight.set(e.nativeEvent.layout.height)}
                   >
-                    Verify results with scholars.
-                  </Text>
+                    <Text
+                      testID="home-disclaimer"
+                      style={[styles.footer, { color: colors.mutedForeground }]}
+                    >
+                      {t('home:verifyWithScholars')}
+                    </Text>
+                  </View>
                 </Animated.View>
               )}
             </Animated.View>
@@ -837,7 +846,7 @@ export default function HomeScreen() {
             pointerEvents="none"
           >
             <Text style={[styles.footer, { color: colors.mutedForeground }]}>
-              Verify results with scholars.
+              {t('home:verifyWithScholars')}
             </Text>
           </Animated.View>
         )}
@@ -994,8 +1003,8 @@ const styles = StyleSheet.create({
   },
   chrome: {
     position: 'absolute',
-    left: 18,
-    right: 18,
+    start: 18,
+    end: 18,
     zIndex: 10,
     flexDirection: 'row',
     justifyContent: 'space-between',
@@ -1123,8 +1132,8 @@ const styles = StyleSheet.create({
     alignItems: 'center',
     gap: 10,
     paddingVertical: 7,
-    paddingLeft: 38,
-    paddingRight: 16,
+    paddingStart: 38,
+    paddingEnd: 16,
     cursor: 'pointer',
   },
   lineText: {
@@ -1136,11 +1145,18 @@ const styles = StyleSheet.create({
   footerWrap: {
     overflow: 'hidden',
   },
+  footerMeasure: {
+    position: 'absolute',
+    top: 0,
+    start: 0,
+    end: 0,
+    paddingHorizontal: 8,
+  },
   // Desktop pins the disclaimer to the paper's very bottom edge,
   // clear of the centered composition.
   footerDesktop: {
     position: 'absolute',
-    right: 0,
+    end: 0,
     bottom: 18,
     alignItems: 'center',
   },
@@ -1161,8 +1177,8 @@ const styles = StyleSheet.create({
   // so the card keeps its width and both edges at the hand-off.
   liftLayer: {
     position: 'absolute',
-    left: 0,
-    right: 0,
+    start: 0,
+    end: 0,
     alignItems: 'center',
   },
   lift: {

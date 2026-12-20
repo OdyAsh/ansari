@@ -87,6 +87,10 @@ import { answerWait } from '@/lib/chat-wait';
 import { traceReducer, type TraceEntry } from '@/lib/chat-trace';
 import { stripStreamingCitations } from '@/lib/citations';
 import { RADIUS, rounded } from '@/constants/radius';
+import { isolateText, t as translate, useT } from '@/lib/i18n';
+import { answerBusy, setAnswerStreaming } from '@/lib/i18n/busy';
+import { useInterfaceDirection } from '@/lib/i18n/direction';
+import { towardEnd } from '@/lib/i18n/flip';
 
 // Key held by the question carried in from the home screen, and then
 // by the server's copy of it once it arrives, so the row survives the
@@ -132,6 +136,7 @@ function SendFailure({
   onRetry: () => void;
 }) {
   const colors = useColors();
+  const t = useT();
   return (
     <View
       style={[
@@ -143,19 +148,19 @@ function SendFailure({
       <Feather name="alert-circle" size={17} color={colors.destructive} />
       <View style={styles.failureCopy}>
         <Text style={[styles.failureTitle, { color: colors.strongForeground }]}>
-          Answer not delivered
+          {t('chat:notDeliveredTitle')}
         </Text>
         <Text
           style={[styles.failureText, { color: colors.mutedForeground }]}
           numberOfLines={2}
         >
-          “{question}” was not delivered. Check your connection, then retry.
+          {t('chat:notDelivered', { question: isolateText(question) })}
         </Text>
       </View>
       <PressableScale
         onPress={onRetry}
         accessibilityRole="button"
-        accessibilityLabel={`Retry question: ${question}`}
+        accessibilityLabel={t('chat:retryQuestion', { question: isolateText(question) })}
         style={(state) => [
           styles.retryInline,
           {
@@ -167,7 +172,7 @@ function SendFailure({
         <Text
           style={[styles.retryInlineText, { color: colors.primaryForeground }]}
         >
-          Retry
+          {t('chat:retry')}
         </Text>
       </PressableScale>
     </View>
@@ -176,6 +181,7 @@ function SendFailure({
 
 export default function ChatScreen() {
   const colors = useColors();
+  const t = useT();
   const screenLandmark = useScreenLandmark();
   const insets = useSafeAreaInsets();
   const queryClient = useQueryClient();
@@ -353,6 +359,17 @@ export default function ChatScreen() {
   // to pace against, so the remainder is hurried out.
   const revealedText = useRevealedText(streamingText, !sendMessage.isPending);
 
+  // While an answer is being written, the language selector refuses a
+  // switch that restarts the app (#499, `lib/i18n/busy.ts`): from the
+  // send (set there, synchronously) until the reveal has written the
+  // last of the text, not only while the request is in flight.
+  const [sendStarted, setSendStarted] = useState(false);
+  const answerIsBusy = answerBusy(sendStarted || sendMessage.isPending, streamingText, revealedText);
+  useEffect(() => {
+    setAnswerStreaming(answerIsBusy);
+    return () => setAnswerStreaming(false);
+  }, [answerIsBusy]);
+
   // A follow-up asked from the foot of a long thread must not be
   // answered off-screen, so sending one brings the waiting line into
   // view. The question carried in from the ask is the exception: it
@@ -381,7 +398,13 @@ export default function ChatScreen() {
     // The carried-in question already renders under ECHO_ID; only a
     // thread-typed follow-up needs the synthetic echo.
     setPendingFollowUp(opening ? '' : content);
-    sendMessage.mutate({ conversationId, data: { content } });
+    // Busy from this moment: `isPending` reaches the render only after the
+    // mutation's batched notification. `sendStarted` carries it until the
+    // call settles, so a send whose pending and settled notices coalesce
+    // still turns busy off.
+    setAnswerStreaming(true);
+    setSendStarted(true);
+    sendMessage.mutate({ conversationId, data: { content } }, { onSettled: () => setSendStarted(false) });
     // Scrolling now would race the waiting line's own layout. The
     // thread follows instead: each size the list reports from here —
     // the question, the waiting line, every chunk of the answer — is
@@ -541,7 +564,7 @@ export default function ChatScreen() {
   useEffect(() => {
     if (awaitingAnswer) {
       wasAwaiting.current = true;
-      announce('Ansari is working on your answer.');
+      announce(translate('chat:working'));
       return;
     }
     // Only for a wait this screen actually saw begin: opening a
@@ -550,7 +573,7 @@ export default function ChatScreen() {
     if (!wasAwaiting.current) return;
     wasAwaiting.current = false;
     if (lastMessage?.role === 'assistant') {
-      announce('Ansari has answered. The reply is on the page.');
+      announce(translate('chat:answered'));
     }
   }, [awaitingAnswer, lastMessage?.role]);
 
@@ -579,7 +602,8 @@ export default function ChatScreen() {
     setShowJumpToLatest(false);
   };
 
-  // Out of the thread with a swipe from the left edge.
+  // Out of the thread with a swipe from the start edge (the left in LTR,
+  // the right in RTL: the page moves toward the end, #499).
   //
   // The page goes with the finger rather than waiting for it to be
   // let go, which is the whole difference between a gesture and a
@@ -598,9 +622,13 @@ export default function ChatScreen() {
   // state or floating in the middle of the paper in the other.
   const [composerBlock, setComposerBlock] = useState(0);
   const backSwipe = useSharedValue(0);
-  const backSlide = useAnimatedStyle(() => ({
-    transform: [{ translateX: backSwipe.get() * screenWidth }],
-  }));
+  const toEnd = towardEnd(useInterfaceDirection());
+  const backSlide = useAnimatedStyle(
+    () => ({
+      transform: [{ translateX: toEnd * backSwipe.get() * screenWidth }],
+    }),
+    [toEnd, screenWidth],
+  );
   const settleBackSwipe = useCallback(
     (committed: boolean, velocity: number) => {
       if (!committed) {
@@ -648,7 +676,9 @@ export default function ChatScreen() {
       <Animated.View style={[styles.flex, backSlide]}>
         {Platform.OS === 'web' && (
           <Head>
-            <title>{threadTitle ? `${threadTitle} · Ansari` : 'Ansari'}</title>
+            <title>
+              {threadTitle ? t('chat:pageTitle', { title: isolateText(threadTitle) }) : 'Ansari'}
+            </title>
           </Head>
         )}
         {/* The inset is animated, so it sits on a wrapper of its own: the
@@ -719,7 +749,7 @@ export default function ChatScreen() {
                   <Text
                     style={[styles.errorText, { color: colors.mutedForeground }]}
                   >
-                    This conversation didn&apos;t load. Check your connection.
+                    {t('chat:loadFailed')}
                   </Text>
                   <PressableScale
                     onPress={() => conversationQuery.refetch()}
@@ -727,7 +757,7 @@ export default function ChatScreen() {
                     // tried; the message above it is not read with the
                     // button when a reader tabs straight to it.
                     accessibilityRole="button"
-                    accessibilityLabel="Try loading this conversation again"
+                    accessibilityLabel={t('chat:loadRetry')}
                     style={(state) => [
                       styles.retryButton,
                       {
@@ -747,7 +777,7 @@ export default function ChatScreen() {
                         { color: colors.primaryForeground },
                       ]}
                     >
-                      Try again
+                      {t('tryAgain')}
                     </Text>
                   </PressableScale>
                 </View>
@@ -853,7 +883,7 @@ export default function ChatScreen() {
                         question={retryQuestion}
                         onRetry={() => send(retryQuestion)}
                       />
-                    ) : null
+                    ) : undefined
                   }
                   renderItem={({ item }) => (
                     // The question carried in from the ask is already drawn,
@@ -896,7 +926,7 @@ export default function ChatScreen() {
                 <PressableScale
                   onPress={jumpToLatest}
                   accessibilityRole="button"
-                  accessibilityLabel="Jump to latest message"
+                  accessibilityLabel={t('chat:jumpToLatest')}
                   style={(state) => [
                     styles.jumpToLatest,
                     {
@@ -905,7 +935,7 @@ export default function ChatScreen() {
                       // of the whole block — safe area, keyboard padding
                       // and a grown field included — rather than on a
                       // number that was true of one state of it.
-                      right: desktop ? 18 : gutter,
+                      end: desktop ? 18 : gutter,
                       bottom: (composerBlock || 92) + 10,
                       backgroundColor: colors.card,
                       borderColor: colors.border,
@@ -919,7 +949,7 @@ export default function ChatScreen() {
                     color={colors.foreground}
                   />
                   <Text style={[styles.jumpText, { color: colors.foreground }]}>
-                    Latest
+                    {t('chat:latest')}
                   </Text>
                 </PressableScale>
               )}
@@ -938,7 +968,7 @@ export default function ChatScreen() {
               <ChatInput
                 onSend={(content: string) => send(content)}
                 sending={sendMessage.isPending}
-                placeholder="Ask a follow-up…"
+                placeholder={t('chat:askFollowUp')}
                 // Disabled until the detail query resolves: `send()` needs
                 // loaded data to capture the reconciler baseline and bails
                 // without it, and `ChatInput` clears its field on send — so
@@ -976,13 +1006,13 @@ export default function ChatScreen() {
             <View
               style={[
                 styles.chrome,
-                { top: insets.top + CHROME_TOP, left: gutter, right: gutter },
+                { top: insets.top + CHROME_TOP, start: gutter, end: gutter },
               ]}
               pointerEvents="box-none"
             >
               <GlassCircleButton
                 onPress={openSidebarDrawer}
-                accessibilityLabel="Menu"
+                accessibilityLabel={t('menu')}
                 testID="menu-button"
               >
                 <Feather name="menu" size={19} color={colors.foreground} />
@@ -1046,8 +1076,8 @@ const styles = StyleSheet.create({
   // on both screens.
   chrome: {
     position: 'absolute',
-    left: 18,
-    right: 18,
+    start: 18,
+    end: 18,
     zIndex: 20,
     flexDirection: 'row',
     justifyContent: 'space-between',

@@ -13,6 +13,7 @@ import Animated, {
 } from 'react-native-reanimated';
 import { AnsariMarkPulse } from '@/components/AnsariMarkPulse';
 import { useColors } from '@/hooks/useColors';
+import { useT } from '@/lib/i18n';
 import { fonts } from '@/constants/colors';
 import { DURATION, EASE_IN_OUT, EASE_OUT } from '@/constants/motion';
 import { ANSARI_MARK_EMBLEM_HEIGHT } from '@/constants/ansariMark';
@@ -59,6 +60,7 @@ export function ThinkingLine({
   trace?: TraceEntry[];
 }) {
   const colors = useColors();
+  const t = useT();
   const sources = sourceProgress(trace);
   const ink = { color: colors.mutedForeground };
   return (
@@ -67,7 +69,7 @@ export function ThinkingLine({
       style={styles.row}
       accessible
       accessibilityRole="text"
-      accessibilityLabel={describe(sources)}
+      accessibilityLabel={describe(sources, t)}
       accessibilityLiveRegion="polite"
     >
       {/* Sized to the line of type it stands in, not to an icon slot:
@@ -83,7 +85,7 @@ export function ThinkingLine({
           the app, so at the accessibility sizes it wraps further. Separate words rather than spans of one Text,
           because a nested span cannot take an opacity of its own. */}
       <View style={styles.words}>
-        <Text style={[styles.text, ink]}>Searching</Text>
+        <Text style={[styles.text, ink]}>{t('answer:searching')}</Text>
         {sources.map((source, i) => (
           <View key={source.key} style={styles.source}>
             {i > 0 && <Text style={[styles.text, ink, styles.dot]}>·</Text>}
@@ -145,13 +147,20 @@ function SourceWord({
 }
 
 /** What a screen reader hears in place of the opacity steps. */
-function describe(sources: SourceProgress[]): string {
-  const said: Record<SourceState, string> = {
-    idle: 'not searched',
-    searching: 'searching',
-    done: 'done',
+function describe(sources: SourceProgress[], t: ReturnType<typeof useT>): string {
+  const said = (source: SourceProgress): string => {
+    switch (source.state) {
+      case 'idle':
+        return t('answer:sourceIdle', { source: source.label });
+      case 'searching':
+        return t('answer:sourceSearching', { source: source.label });
+      case 'done':
+        return t('answer:sourceDone', { source: source.label });
+    }
   };
-  return `Searching sources. ${sources.map((s) => `${s.label} ${said[s.state]}`).join(', ')}.`;
+  return t('answer:searchingSources', {
+    list: sources.map(said).join(t('answer:searchListSeparator')),
+  });
 }
 
 /**
