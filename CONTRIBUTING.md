@@ -34,9 +34,10 @@ You need **Node 22** (22.18 or newer; `.nvmrc` pins the major for `nvm use`).
 environment contract, and [`apps/api/README.md`](apps/api/README.md) covers the
 backend in more depth.
 
-This is a **pnpm workspace** (`apps/api/` + `apps/frontend/`) driven by
-**[Turborepo](https://turborepo.com)**: install once at the repo root, then run
-tasks from the root — `pnpm dev` brings up the whole stack (api, auth, frontend) at once.
+This is a **pnpm workspace** (`apps/api/`, `apps/auth/`, `apps/frontend/`, `apps/mcp/`, the
+model evaluation harness `apps/eval/`, and the shared `packages/*`) driven by **[Turborepo](https://turborepo.com)**: install once at the
+repo root, then run tasks from the root — `pnpm dev` brings up the whole stack (api, auth,
+frontend and the MCP server) at once.
 
 ```bash
 corepack enable         # provides pnpm (version pinned in package.json)
@@ -56,15 +57,29 @@ cp .env.example .env    # DATABASE_URL = the ansari_auth owner URL; the service'
 pnpm db:migrate         # applies packages/auth/drizzle/ to that DATABASE_URL
 cd ../..
 
-# Then, from the repo root: starts api (:3000), auth (:3100) and frontend together
+# Then, from the repo root: starts api (:3000), auth (:3100), the frontend and the
+# MCP server (:3001) together
 pnpm dev
 ```
 
+Both `.env` files need `ENVIRONMENT=development`. It has no default in any process
+(#314); the `.env.example` files set it, but a `.env` copied before then lacks it, and
+then api fails at its first config read and auth refuses to start, each naming
+`ENVIRONMENT`.
+
 `pnpm dev` includes `apps/auth`. Without its `.env`, auth's pane shows the
 env-validation error naming the missing variables and the other apps keep
-running; `pnpm dev:no-auth` starts api + frontend only. The frontend talks to
+running; `pnpm dev:no-auth` starts api + frontend only.
+
+`pnpm dev` also starts the MCP server (`apps/mcp`) on `:3001`, after a cached build
+that shows as its own `ansari-mcp#build` row. A local api refuses MCP calls without
+an `ansari-mcp` key, as a deployed one does: issue a development key and put
+`ANSARI_API_AUTHORIZATION=Bearer <key>` in `apps/mcp/.env`, or run api with
+`MCP_COMPLETE_KEY_MODE=log-only`. `pnpm mcp inspect` opens the MCP Inspector on it. The
+steps are in [`apps/mcp/README.md`](apps/mcp/README.md), under "Local development". The frontend talks to
 **staging** unless `EXPO_PUBLIC_API_URL=http://localhost:3000` and
-`EXPO_PUBLIC_AUTH_URL=http://localhost:3100` are set.
+`EXPO_PUBLIC_AUTH_URL=http://localhost:3100` are set in `apps/frontend/.env.local`
+(since SDK 58 a dev bundle lets that file win over the shell; see the frontend README).
 
 **Two databases.** Development and CI use two: the app database (`apps/api`,
 e.g. `ansari`) and the auth database (`apps/auth`, e.g. `ansari_auth`), each
@@ -83,7 +98,8 @@ The test suites need neither database (they run on pglite).
 `pnpm dev` needs a real terminal: it runs Turbo's interactive UI so the Expo dev
 server keeps its keypress shortcuts (`i`, `a`, `w`, `r`) while sharing a console
 with the API and auth. To run one app on its own — or in a script or non-TTY shell — use
-`pnpm api dev`, `pnpm auth dev` or `pnpm frontend start`.
+`pnpm api dev`, `pnpm auth dev`, `pnpm frontend start` or, for the MCP server,
+`pnpm mcp build && pnpm mcp dev` (`pnpm dev:mcp` does both, in a real terminal).
 
 **Use pnpm, not npm or yarn.** The single authoritative lockfile is the root
 `pnpm-lock.yaml`; there are deliberately no per-package lockfiles. Shared
@@ -104,33 +120,90 @@ pnpm build         # both apps
 ```
 
 Turbo prints which packages each task ran in, so the scope is always visible
-rather than implied. A second identical run is a cache hit.
+rather than implied. A second identical run is a cache hit, except for the
+repo-wide source scans (`apps/repo-scans`), which read the whole tree and so run
+every time; they take a few seconds.
 
 CI runs the same tasks (with `test:coverage` for the api) using the dummy env in
-`apps/api/.env.ci` — no secrets needed. `pnpm build` needs no env at all. The
-api test suite does: load that env the way CI does before testing the api:
-
-```bash
-set -a && . ./apps/api/.env.ci && set +a
-pnpm test
-```
-
-Without it the api tests fail with `Environment validation failed`: `apps/api`
-Zod-validates its configuration on first use, and Turborepo's strict env mode
-only forwards variables declared in `turbo.json`. The build never touches the
-config, so it passes either way (the database handle is created lazily, #260).
+`apps/api/.env.ci` — no secrets needed. Locally, neither `pnpm build` nor the api
+tests need any env loaded. `apps/api` Zod-validates its configuration on first
+use, and its `vitest.config.ts` supplies the values in `.env.ci` for the variables
+your shell has not set (#514); a variable you export wins, and `apps/api/.env` is
+not read by the tests. The build never touches the config (the database handle is
+created lazily, #260).
 
 You can still target one package directly — `pnpm api lint`, `pnpm frontend web`,
 `pnpm api db:migrate` — which is the right thing for scripts Turbo does not model.
+
+### Windows
+
+The suite runs on Windows as it does on Linux, with no machine-wide Git setting to
+change. The root `.gitattributes` pins every text file to LF in the working tree
+(`* text=auto eol=lf`), so a `core.autocrlf=true` checkout still gives the suites
+the bytes they hash and match.
+
+If you cloned before that file existed, the checked-in files stay CRLF and the
+contract and documentation tests fail on line endings alone (#449). `git status`
+shows nothing wrong, because the index is already LF; `git ls-files --eol` shows
+`w/crlf` on the affected files. To repair, commit or `git stash -u` your work
+first, then re-check out once:
+
+```bash
+git rm --cached -r . && git reset --hard
+```
+
+That discards uncommitted changes to tracked files, so the commit or stash is not
+optional. Cloning afresh works too. `git add --renormalize .` does not: it leaves
+the working tree CRLF and stages your local edits.
+
+The CORS suite boots a real Next dev server on a temporary copy of `apps/api`.
+The copy is made beside the app, not in `%TEMP%`, because Next cannot load its
+own client entry points from a copy on another drive (#449).
+
+Verified on Windows for `apps/api`, `apps/auth` and `apps/repo-scans`.
+
+`apps/auth`'s cutover tests run the real scripts in `apps/auth/scripts/cutover` through
+**Git Bash**, never through a bare `bash`: on a stock Windows machine `bash` on `PATH` is WSL,
+which cannot see `C:\` paths at all. The bash is resolved from `ANSARI_TEST_BASH`, then
+`windows.gitBashPath` in `.codev/config.json`, then Git for Windows' default install path
+(`C:\Program Files\Git\bin\bash.exe`) — so a fresh clone with Git for Windows installed needs
+no setup, and the config file is only for unusual installs. A bash that is WSL is refused with
+a message naming the fix, and so is an `ANSARI_TEST_BASH` that names a file that does not exist.
+`ANSARI_TEST_BASH` reaches the tests under `pnpm test` (it is a `passThroughEnv` of the test task
+in `apps/auth/turbo.json`) but is not part of the cache key: after changing it, run with
+`--force`, or Turborepo may replay the earlier result.
+
+Seven cases in `tests/cutover/copy.test.ts` are skipped on Windows: they need a real terminal
+(`script`), which Git for Windows does not ship, and `winpty` cannot give a Node child a pty.
+The refusal branch they share — "stdout redirected" — is covered by the non-tty cases in the
+same file, which run everywhere. The positive branch is exercised by the operator on the real
+machine at cutover time, which is the only place it matters.
+
+Two tests skip on Windows, because they run a shell line taken from a Linux image's
+Dockerfile (#548): `apps/mcp/test/container-release.test.ts` and the release case in
+`apps/frontend/tests/web-image.test.ts`. CI runs both on Linux.
 
 ## Pull requests
 
 - **Branch from `develop` and target `develop`** — not `main`. `main` is
   production and is only ever fast-forwarded to `develop` during a release (see
   [RELEASE.md](RELEASE.md)), so PRs against it can't be merged.
-- CI must be green before a PR can merge. `develop` requires all four checks:
+- CI must be green before a PR can merge. `develop` requires seven checks,
+  which are every job of `.github/workflows/ci.yml`: `gitleaks (secret scan)`,
   `api (lint, typecheck, test, build)`, `auth (lint, typecheck, test, build)`,
-  `frontend (lint, typecheck)`, and `gitleaks (secret scan)`. The
+  `frontend (lint, typecheck)`, `eval (lint, typecheck, test)` (the model
+  evaluation harness, `apps/eval/`), `repo scans (lint, typecheck, test)` (the
+  repo-wide source scans, `apps/repo-scans/`) and
+  `whatsapp service (lint, typecheck, test, build)` (`apps/whatsapp/`). Three
+  more checks are not required: `MCP application`, which runs only when a pull
+  request touches `apps/mcp/` or the shared files its workflow lists,
+  `API image (upload stage reaches Sentry)`, which runs only when one touches
+  the API image's upload of its source maps, and
+  `frontend end-to-end (Playwright)`, which runs only when one touches
+  `apps/frontend/`, `packages/` or the workspace's own files. Fix a
+  failure in any of them all the same; the branch protection rule just does not block
+  the merge on it. No CI job builds, lints or tests the old projects under
+  `legacy/`. The
   [Checks](#checks) above are the same tasks, so passing them locally is a good
   predictor. If the secret scan fails, see [Secret scanning](#secret-scanning).
 - Stage files explicitly (`git add path/to/file`). Please don't use `git add -A`
@@ -160,8 +233,8 @@ papercuts:
   `codev/state/<id>_thread.md` with your PR. They are expected, not noise:
   builder thread files are versioned on purpose.
 - In a fresh worktree, porch's `build` check passes with no env loaded
-  ([#260](https://github.com/iaser-ai/ansari/issues/260)). Running the api tests
-  still needs the dummy env first: `set -a && . ./apps/api/.env.ci && set +a`.
+  ([#260](https://github.com/iaser-ai/ansari/issues/260)), and so do the api
+  tests ([#514](https://github.com/iaser-ai/ansari/issues/514)).
 - Porch gate approvals recorded in your fork are your own state, not maintainer
   approval. Maintainers review and merge (with merge commits, never squash).
 - Sync your fork's `develop` with upstream before branching. A stale base means

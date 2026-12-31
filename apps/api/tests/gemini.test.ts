@@ -49,6 +49,7 @@ beforeEach(() => {
   process.env.GEMINI_API_KEY = 'test-gemini-key';
   process.env.KALEMAT_API_KEY = 'test-kalemat-key';
   process.env.USUL_API_TOKEN = 'test-usul-token';
+  process.env.ENVIRONMENT = 'development';
 });
 
 describe('Gemini Client (Spec 0004)', () => {
@@ -378,8 +379,15 @@ describe('Transient 429 recovery (retry + model fallback)', () => {
     const res = await callGemini('What is sabr?');
 
     expect(res.text).toBe('answer from gemini-primary'); // recovered
+    expect(res.modelId).toBe('gemini-primary');
     expect(sdk.calls).toBe(2); // one 429, then success on retry
-    expect(warn).toHaveBeenCalledWith(expect.stringContaining('RESOURCE_EXHAUSTED'));
+    // The retry line names the attempt and carries the error's name, never its text.
+    expect(warn).toHaveBeenCalledTimes(1);
+    expect(warn).toHaveBeenCalledWith(
+      expect.stringMatching(/^\[gemini\] callGemini: transient error on gemini-primary \(attempt 1\/4\), retrying in \d+ms$/),
+      { name: 'Error' }
+    );
+    expect(warn).not.toHaveBeenCalledWith(expect.stringContaining('answered by fallback'));
     warn.mockRestore();
   });
 
@@ -400,6 +408,11 @@ describe('Transient 429 recovery (retry + model fallback)', () => {
     expect(sdk.modelsTried.filter((m) => m === 'gemini-primary').length).toBe(4); // 4 primary attempts
     expect(sdk.modelsTried.at(-1)).toBe('gemini-fallback');
     expect(warn).toHaveBeenCalledWith(expect.stringContaining('falling back'));
+    // Issue #402: the response and the log both name the model that answered.
+    expect(res.modelId).toBe('gemini-fallback');
+    expect(warn).toHaveBeenCalledWith(
+      '[gemini] callGemini: answered by fallback gemini-fallback (primary gemini-primary did not answer)'
+    );
     warn.mockRestore();
   });
 });

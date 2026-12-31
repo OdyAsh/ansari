@@ -10,7 +10,7 @@
  * continueWithToolResult, buildHistoryFromMessages, GeminiResponse,
  * GeminiCallOptions, GeminiStreamEvent, GeminiToolCall, GeminiUsageMetadata.
  */
-import * as Sentry from '@sentry/nextjs';
+import { diagnostic, errorShape, logLine } from '../report';
 import {
   GoogleGenAI,
   ThinkingLevel,
@@ -158,6 +158,8 @@ function buildConfig(options: GeminiCallOptions): GenerateContentConfig {
   return {
     systemInstruction: options.systemPrompt,
     tools: options.tools,
+    ...(options.responseMimeType ? { responseMimeType: options.responseMimeType } : {}),
+    ...(options.responseSchema ? { responseSchema: options.responseSchema } : {}),
     // Bounds runaway decoding loops (issue #51). Thinking-inclusive on Gemini 3;
     // sized with large headroom — see MAX_OUTPUT_TOKENS above.
     maxOutputTokens: MAX_OUTPUT_TOKENS,
@@ -216,6 +218,12 @@ export interface GeminiResponse {
   allParts: Part[];
   /** Whether this response contains thinking parts */
   hasThinking: boolean;
+  /**
+   * The model that wrote this response (issue #402). After a failover it is
+   * config.gemini.fallbackModel, not the model the call asked for, so provenance
+   * must be read from here and never from the configuration.
+   */
+  modelId: string;
   /** Token usage metadata */
   usage?: GeminiUsageMetadata;
   /** Duration in milliseconds */
@@ -239,6 +247,9 @@ export interface GeminiCallOptions {
   history?: Content[];
   /** Enable tool usage */
   tools?: Tool[];
+  /** Optional structured response format for model output. */
+  responseMimeType?: GenerateContentConfig['responseMimeType'];
+  responseSchema?: GenerateContentConfig['responseSchema'];
   /**
    * Optional per-call overall timeout in ms (issue #49). The effective deadline is
    * `min(GEMINI_TIMEOUT_MS, timeoutMs)`, so a caller (e.g. the facilitator's request
@@ -256,6 +267,14 @@ export interface GeminiCallOptions {
    * Vertex pool); kept for future per-call routing. Omit for the configured default.
    */
   model?: string;
+  /**
+   * Pin the call to its primary model (issue #393): never fail over to
+   * config.gemini.fallbackModel. A 429 then takes the bounded same-model retries, and a
+   * call that still fails surfaces its error instead of an answer written by another
+   * model. For evaluation runs, where an answer must be attributable to the model under
+   * test. Omit for the configured failover.
+   */
+  noModelFallback?: boolean;
   /** Streaming callback for text chunks */
   onTextChunk?: (text: string) => void | Promise<void>;
   /** Callback for thinking parts (for logging, not display) */
@@ -373,6 +392,14 @@ function backoffDelayMs(attemptNum: number): number {
 const sleep = (ms: number): Promise<void> => new Promise((resolve) => setTimeout(resolve, ms));
 
 /**
+ * No silent failover (issue #402): the "falling back" lines say a fallback was TRIED;
+ * this one says it ANSWERED. Model ids and the call label only.
+ */
+function logFallbackAnswered(label: string, primary: string, fallback: string): void {
+  logLine('warn', `[gemini] ${label}: answered by fallback ${fallback} (primary ${primary} did not answer)`);
+}
+
+/**
  * Run a Gemini establishment call with retry + model fallback.
  *
  * Tries the primary model (config.gemini.model) up to MAX_RETRIES+1 times with
@@ -388,10 +415,12 @@ async function withRetry<T>(
   operation: (model: string) => Promise<T>,
   label: string,
   // Per-call primary override (issue #70); see GeminiCallOptions.model.
-  primaryOverride?: string
+  primaryOverride?: string,
+  // Pinned call (issue #393); see GeminiCallOptions.noModelFallback.
+  noModelFallback = false
 ): Promise<T> {
   const primary = primaryOverride ?? config.gemini.model;
-  const fallback = config.gemini.fallbackModel;
+  const fallback = noModelFallback ? undefined : config.gemini.fallbackModel;
   let lastError: unknown;
 
   for (let attempt = 0; attempt <= MAX_RETRIES; attempt++) {
@@ -405,10 +434,10 @@ async function withRetry<T>(
       if (attempt < MAX_RETRIES) {
         const backoff = Math.min(RETRY_MAX_DELAY_MS, RETRY_BASE_DELAY_MS * 2 ** attempt);
         const delay = backoff + Math.floor(Math.random() * 0.3 * backoff);
-        console.warn(
-          `[gemini] ${label}: transient error on ${primary} (attempt ${attempt + 1}/${MAX_RETRIES + 1}), retrying in ${delay}ms — ${
-            (error as Error)?.message?.slice(0, 140) ?? error
-          }`
+        logLine(
+          'warn',
+          `[gemini] ${label}: transient error on ${primary} (attempt ${attempt + 1}/${MAX_RETRIES + 1}), retrying in ${delay}ms`,
+          errorShape(error)
         );
         await new Promise((resolve) => setTimeout(resolve, delay));
       }
@@ -417,11 +446,14 @@ async function withRetry<T>(
 
   // Primary exhausted on transient errors — last resort: try the fallback model.
   if (fallback && fallback !== primary) {
-    console.warn(
+    logLine(
+      'warn',
       `[gemini] ${label}: ${primary} exhausted after ${MAX_RETRIES + 1} attempts, falling back to ${fallback}`
     );
     try {
-      return await operation(fallback);
+      const result = await operation(fallback);
+      logFallbackAnswered(label, primary, fallback);
+      return result;
     } catch (error) {
       lastError = error;
     }
@@ -464,10 +496,12 @@ async function streamWithRetry(
   openStream: (model: string) => ReturnType<Chat['sendMessageStream']>,
   emit: (event: GeminiStreamEvent) => boolean | Promise<boolean>,
   // Per-call primary override (issue #70); see GeminiCallOptions.model.
-  primaryOverride?: string
+  primaryOverride?: string,
+  // Pinned call (issue #393); see GeminiCallOptions.noModelFallback.
+  noModelFallback = false
 ): Promise<GeminiResponse> {
   const primary = primaryOverride ?? config.gemini.model;
-  const fallback = config.gemini.fallbackModel;
+  const fallback = noModelFallback ? undefined : config.gemini.fallbackModel;
   // The fallback only buys us anything when it's a DIFFERENT model — it draws on a
   // separate Vertex capacity pool. GEMINI_FALLBACK_MODEL defaults to the same value
   // as GEMINI_MODEL (lib/config.ts), so this is commonly false; the 429 fast-failover
@@ -617,13 +651,7 @@ async function streamWithRetry(
       // fullText length is not PII; never log the text itself. payloadCallCount
       // measures how often the guard co-occurs with function calls (issue #70).
       const summary = { label, chars: fullText.length, toolCalls: toolCalls.length, payloadCallCount };
-      console.warn('[gemini] repetition loop detected — stream cut early (issue #51)', summary);
-      Sentry.addBreadcrumb({
-        category: 'gemini',
-        level: 'warning',
-        message: 'repetition loop detected — stream cut early (issue #51)',
-        data: summary,
-      });
+      logLine('warn', '[gemini] repetition loop detected — stream cut early (issue #51)', summary);
     }
 
     // Stream ended without ever proving non-degenerate: a silent mid-stream
@@ -639,11 +667,8 @@ async function streamWithRetry(
     // and would mint a Vertex 400 on the turn's replay. Counts only, never content.
     if (payloadCallCount !== toolCalls.length) {
       const summary = { label, toolCallCount: toolCalls.length, payloadCallCount, repetitionCut };
-      console.warn('[gemini] functionCall/toolCalls desync — replayed history will mismatch (issue #70)', summary);
-      Sentry.captureMessage('gemini functionCall/toolCalls desync', {
-        level: 'warning',
-        extra: summary,
-      });
+      logLine('warn', '[gemini] functionCall/toolCalls desync — replayed history will mismatch (issue #70)', summary);
+      diagnostic('gemini functionCall/toolCalls desync', 'warning', summary);
     }
 
     return {
@@ -652,6 +677,7 @@ async function streamWithRetry(
       rawPayload,
       allParts,
       hasThinking,
+      modelId: model,
       usage: finalUsage,
       durationMs: Date.now() - startTime,
       finishReason,
@@ -674,17 +700,18 @@ async function streamWithRetry(
       // bounded primary backoff-retries (a shared-quota 429 typically clears in
       // seconds), preserving the pre-#44 behavior for that config.
       if (isResourceExhausted(error) && hasDistinctFallback) {
-        console.warn(
+        logLine(
+          'warn',
           `[gemini] ${label}: 429 on ${primary} before first token — skipping primary retries, failing over to ${fallback}`
         );
         break;
       }
       if (attemptNum < MAX_RETRIES) {
         const delay = backoffDelayMs(attemptNum);
-        console.warn(
-          `[gemini] ${label}: transient error before first token on ${primary} (attempt ${attemptNum + 1}/${MAX_RETRIES + 1}), retrying in ${delay}ms — ${
-            (error as Error)?.message?.slice(0, 140) ?? error
-          }`
+        logLine(
+          'warn',
+          `[gemini] ${label}: transient error before first token on ${primary} (attempt ${attemptNum + 1}/${MAX_RETRIES + 1}), retrying in ${delay}ms`,
+          errorShape(error)
         );
         await sleep(delay);
       }
@@ -698,17 +725,20 @@ async function streamWithRetry(
   // hanging (issue #44). Non-429 errors surface on the first fallback attempt,
   // preserving the issue #41 single-attempt truncation/fallback behavior.
   if (!emitted && hasDistinctFallback) {
-    console.warn(`[gemini] ${label}: falling back to ${fallback}`);
+    logLine('warn', `[gemini] ${label}: falling back to ${fallback}`);
     for (let attemptNum = 0; attemptNum <= FALLBACK_MAX_RETRIES; attemptNum++) {
       try {
-        return await attempt(fallback);
+        const response = await attempt(fallback);
+        logFallbackAnswered(label, primary, fallback);
+        return response;
       } catch (error) {
         lastError = error;
         if (emitted || !isRetryableError(error)) throw error;
         // Only a 429 is worth retrying on the fallback; anything else surfaces now.
         if (!isResourceExhausted(error) || attemptNum >= FALLBACK_MAX_RETRIES) throw error;
         const delay = backoffDelayMs(attemptNum);
-        console.warn(
+        logLine(
+          'warn',
           `[gemini] ${label}: 429 on fallback ${fallback} (attempt ${attemptNum + 1}/${FALLBACK_MAX_RETRIES + 1}), retrying in ${delay}ms`
         );
         await sleep(delay);
@@ -799,7 +829,7 @@ function streamRawPayload(finalContent: Content | undefined, allParts: Part[]): 
 /**
  * Parse a non-streaming response into GeminiResponse format
  */
-function parseResponse(response: GenerateContentResponse): GeminiResponse {
+function parseResponse(response: GenerateContentResponse, modelId: string): GeminiResponse {
   const candidate = response.candidates?.[0];
 
   if (!candidate || !candidate.content) {
@@ -809,6 +839,7 @@ function parseResponse(response: GenerateContentResponse): GeminiResponse {
       rawPayload: { role: 'model', parts: [] },
       allParts: [],
       hasThinking: false,
+      modelId,
     };
   }
 
@@ -820,6 +851,7 @@ function parseResponse(response: GenerateContentResponse): GeminiResponse {
     rawPayload: candidate.content, // Preserve exact format with thought signatures
     allParts: parts,
     hasThinking: hasThinkingParts(parts),
+    modelId,
   };
 }
 
@@ -850,15 +882,15 @@ export async function callGemini(
 ): Promise<GeminiResponse> {
   const ai = getClient();
 
-  const response = await withRetry((model) => {
+  const { response, model } = await withRetry(async (model) => {
     const chat: Chat = ai.chats.create({
       model,
       config: buildConfig(options),
       history: options.history ?? [],
     });
-    return chat.sendMessage({ message });
-  }, 'callGemini', options.model);
-  return parseResponse(response);
+    return { response: await chat.sendMessage({ message }), model };
+  }, 'callGemini', options.model, options.noModelFallback);
+  return parseResponse(response, model);
 }
 
 /**
@@ -903,7 +935,8 @@ export async function callGeminiStreaming(
         return chat.sendMessageStream({ message });
       },
       emit,
-      options.model
+      options.model,
+      options.noModelFallback
     );
 
   return await withTimeout(streamingOperation(), GEMINI_TIMEOUT_MS, 'Gemini streaming call');
@@ -980,7 +1013,8 @@ export async function* streamGemini(
           notify();
           return true;
         },
-        options.model
+        options.model,
+        options.noModelFallback
       );
 
       queue.push({ type: 'done', response });
@@ -1142,7 +1176,8 @@ export async function continueWithToolResult(
         return chat.sendMessageStream({ message: TOOL_CONTINUATION_DIRECTIVE });
       },
       emit,
-      options.model
+      options.model,
+      options.noModelFallback
     );
 
   return await withTimeout(streamingOperation(), GEMINI_TIMEOUT_MS, 'Gemini tool result call');

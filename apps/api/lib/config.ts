@@ -1,3 +1,4 @@
+import { ENVIRONMENTS, environmentIssue } from '@ansari/types/environment';
 import { z } from 'zod';
 
 const AUTH_SERVICE_VARS = [
@@ -7,7 +8,43 @@ const AUTH_SERVICE_VARS = [
   'AUTH_LAYER_ORIGIN',
 ] as const;
 
-const envSchema = z.object({
+/** Optional elsewhere, required under NODE_ENV=production: a name added here must also be in the deploy docs (tests/cutover-docs.test.ts). */
+export const PRODUCTION_REQUIRED_VARS = [...AUTH_SERVICE_VARS, 'FRONTEND_URL'] as const;
+
+/** An http(s) origin and nothing more: no path, query, fragment or credentials. A bare trailing slash passes. */
+function isWebOrigin(value: string): boolean {
+  if (!URL.canParse(value)) return false;
+  const url = new URL(value);
+  return (
+    (url.protocol === 'https:' || url.protocol === 'http:') &&
+    url.username === '' &&
+    url.password === '' &&
+    url.pathname === '/' &&
+    url.search === '' &&
+    url.hash === ''
+  );
+}
+
+/** The reasoning efforts Mistral 5 Flash takes; its reasoning cannot be turned off (#605). */
+export const MISTRAL_REASONING_EFFORTS = ['low', 'high', 'max'] as const;
+export type MistralReasoningEffort = (typeof MISTRAL_REASONING_EFFORTS)[number];
+
+/**
+ * https, or http to this machine. The bearer token is sent to this URL. The
+ * parsed host is compared, not a prefix: `http://localhost.example.com` is
+ * another machine.
+ */
+function isHttpsOrLoopback(value: string): boolean {
+  if (!URL.canParse(value)) return false;
+  const { protocol, hostname } = new URL(value);
+  if (protocol === 'https:') return true;
+  return protocol === 'http:' && (hostname === 'localhost' || /^127(\.\d{1,3}){3}$/.test(hostname));
+}
+
+/** The service-wide per-IP cap when `API_IP_RATE_LIMIT_PER_MINUTE` is unset: twice an `api` key's initial window. */
+export const DEFAULT_API_IP_RATE_LIMIT_PER_MINUTE = 600;
+
+export const envSchema = z.object({
   // Database
   DATABASE_URL: z.string().min(1, 'DATABASE_URL is required'),
 
@@ -25,6 +62,15 @@ const envSchema = z.object({
   // apps/api's own origin, sent as `Origin` on the layer's calls to apps/auth
   // (which trusts it for CSRF only, never for CORS). Same value as apps/auth's.
   AUTH_LAYER_ORIGIN: z.string().url('AUTH_LAYER_ORIGIN must be a valid URL').optional(),
+
+  // The web app's public origin, which links handed to people are built from
+  // (#319: `share_url`). The same value as apps/auth's FRONTEND_URL. Optional
+  // here so development and tests run without it; required in production by the
+  // refinement below, and checked again by `config.webOrigin`.
+  FRONTEND_URL: z
+    .string()
+    .refine(isWebOrigin, 'FRONTEND_URL must be an http(s) origin with no path')
+    .optional(),
 
   // AI - Facilitator (Gemini)
   // Either Vertex AI (preferred) or the public Gemini API must be configured.
@@ -104,14 +150,76 @@ const envSchema = z.object({
     ),
   INKLING_API_KEY: z.string().min(1, 'INKLING_API_KEY must not be empty when set').optional(),
 
+  // AI - Mistral (#605), for evaluation only: it answers requests that name
+  // `ansari-facilitator-mistral` on /v1/chat/completions and no others. It is
+  // no value of PRIMARY_BACKEND, no fallback and no rescue. Without a key those
+  // requests get 503. Out-of-range values fail at parse, no clamping.
+  MISTRAL_API_KEY: z.string().min(1, 'MISTRAL_API_KEY must not be empty when set').optional(),
+  MISTRAL_MODEL: z.string().min(1, 'MISTRAL_MODEL must not be empty').default('mistral-5-flash'),
+  MISTRAL_BASE_URL: z
+    .string()
+    .refine(
+      isHttpsOrLoopback,
+      'MISTRAL_BASE_URL must be a full https URL (http is allowed only for localhost and 127.x.x.x)'
+    )
+    .default('https://api.mistral.ai/v1/chat/completions'),
+  // Reasoning counts against this cap, so a low one leaves no visible answer.
+  MISTRAL_MAX_TOKENS: z.coerce
+    .number()
+    .int('MISTRAL_MAX_TOKENS must be an integer')
+    .min(8192, 'MISTRAL_MAX_TOKENS must be in the 8192-256000 window')
+    .max(256000, 'MISTRAL_MAX_TOKENS must be in the 8192-256000 window')
+    .default(32768),
+  // Caps one call; never extends it past what is left of the request's budget.
+  MISTRAL_TIMEOUT_MS: z.coerce
+    .number()
+    .int('MISTRAL_TIMEOUT_MS must be an integer')
+    .min(30000, 'MISTRAL_TIMEOUT_MS must be in the 30000-600000 window')
+    .max(600000, 'MISTRAL_TIMEOUT_MS must be in the 30000-600000 window')
+    .default(180000),
+  // Used when the request sends no `reasoning_effort`.
+  MISTRAL_REASONING_EFFORT: z.enum(MISTRAL_REASONING_EFFORTS).default('high'),
+
   // Islamic Tools
   KALEMAT_API_KEY: z.string().min(1, 'KALEMAT_API_KEY is required'),
   USUL_API_TOKEN: z.string().min(1, 'USUL_API_TOKEN is required'),
   USUL_BASE_URL: z.string().default('https://api.usul.ai/v1/vector-search'),
 
-  // External evaluation harnesses (e.g. IslamicMMLU leaderboard) authenticate
-  // against /v1/chat/completions with this bearer token. Optional in dev.
-  LEADERBOARD_API_KEY: z.string().min(32).optional(),
+  // How /v2/mcp-complete treats its service key (#314): `log-only` verifies
+  // and records the verdict but serves anyway (the rollout week); `enforce`
+  // (the default when unset) refuses a missing or invalid key. Any other value
+  // fails validation, so a typo can never quietly open the route. Remove it
+  // and the log-only branch one week after enforcement; the follow-up issue
+  // is opened at enforce (rollout step 6).
+  MCP_COMPLETE_KEY_MODE: z.enum(['log-only', 'enforce']).optional(),
+
+  // Thread history limits (issue #400), in estimated tokens of the history a
+  // turn would send (lib/facilitator/history-limit.ts). At WARN the answer
+  // opens with a notice to start a new conversation; at BLOCK no model is
+  // called and the notice is the answer. WARN must be below BLOCK (checked
+  // below); anything but a positive integer fails here, no clamping.
+  // The service-wide per-IP cap, in requests per minute (#441, Amendment A3):
+  // the one number the middleware (`src/middleware.ts`) counts against, per
+  // IP on the keyed and anonymous rules and per IP and bearer on the rest.
+  // It must stay above the largest rate window of any `api` key (300 at
+  // issue), so a client inside its key's limit never meets it.
+  API_IP_RATE_LIMIT_PER_MINUTE: z.coerce
+    .number()
+    .int('API_IP_RATE_LIMIT_PER_MINUTE must be an integer')
+    .min(1, 'API_IP_RATE_LIMIT_PER_MINUTE must be at least 1')
+    .max(100_000, 'API_IP_RATE_LIMIT_PER_MINUTE must be at most 100000')
+    .default(DEFAULT_API_IP_RATE_LIMIT_PER_MINUTE),
+
+  THREAD_HISTORY_WARN_TOKENS: z.coerce
+    .number()
+    .int('THREAD_HISTORY_WARN_TOKENS must be an integer')
+    .positive('THREAD_HISTORY_WARN_TOKENS must be positive')
+    .default(150000),
+  THREAD_HISTORY_BLOCK_TOKENS: z.coerce
+    .number()
+    .int('THREAD_HISTORY_BLOCK_TOKENS must be an integer')
+    .positive('THREAD_HISTORY_BLOCK_TOKENS must be positive')
+    .default(200000),
 
   // App version control
   MAINTENANCE_MODE: z
@@ -125,9 +233,16 @@ const envSchema = z.object({
 
   // Optional
   NODE_ENV: z.enum(['development', 'production', 'test']).default('development'),
+  // The deployment label (#314 Amendment 3): the Sentry environment. Required
+  // everywhere, no default (owner, 2026-11-12); staging or production under
+  // NODE_ENV=production (below). Checked at production boot
+  // (lib/boot-check.ts), at first config access elsewhere, never at build.
+  ENVIRONMENT: z.enum(ENVIRONMENTS),
 }).superRefine((env, ctx) => {
+  const environment = environmentIssue(env.NODE_ENV, env.ENVIRONMENT);
+  if (environment) ctx.addIssue({ code: 'custom', path: ['ENVIRONMENT'], message: environment });
   if (env.NODE_ENV === 'production') {
-    for (const name of AUTH_SERVICE_VARS) {
+    for (const name of PRODUCTION_REQUIRED_VARS) {
       if (!env[name]) {
         ctx.addIssue({
           code: 'custom',
@@ -136,6 +251,13 @@ const envSchema = z.object({
         });
       }
     }
+  }
+  if (env.THREAD_HISTORY_WARN_TOKENS >= env.THREAD_HISTORY_BLOCK_TOKENS) {
+    ctx.addIssue({
+      code: 'custom',
+      path: ['THREAD_HISTORY_WARN_TOKENS'],
+      message: 'THREAD_HISTORY_WARN_TOKENS must be below THREAD_HISTORY_BLOCK_TOKENS',
+    });
   }
   // Fail fast at first config access, not at first chat request: an inkling
   // primary with no credential would otherwise serve a server whose every
@@ -206,6 +328,16 @@ export const config = {
     };
   },
 
+  /**
+   * The web app's origin, never with a trailing slash (#319). Throws, naming
+   * the variable, when it is unset.
+   */
+  get webOrigin(): string {
+    const url = getEnv().FRONTEND_URL;
+    if (!url) throw new Error('The web app is not configured: set FRONTEND_URL.');
+    return new URL(url).origin;
+  },
+
   get gemini() {
     const env = getEnv();
     const project = env.GOOGLE_CLOUD_PROJECT;
@@ -242,6 +374,19 @@ export const config = {
     };
   },
 
+  /** Mistral, for the evaluation model id only (#605). No `apiKey`: not configured. */
+  get mistral() {
+    const env = getEnv();
+    return {
+      apiKey: env.MISTRAL_API_KEY,
+      baseUrl: env.MISTRAL_BASE_URL,
+      model: env.MISTRAL_MODEL,
+      maxTokens: env.MISTRAL_MAX_TOKENS,
+      timeoutMs: env.MISTRAL_TIMEOUT_MS,
+      reasoningEffort: env.MISTRAL_REASONING_EFFORT,
+    };
+  },
+
   /**
    * Which client serves the facilitator's PRIMARY calls (issue #95).
    * 'gemini' (default) is the supported production configuration; 'inkling'
@@ -264,9 +409,22 @@ export const config = {
     };
   },
 
-  get leaderboard() {
+  /** /v2/mcp-complete's key rollout mode (#314); `enforce` when unset. */
+  get mcpCompleteKeyMode(): 'log-only' | 'enforce' {
+    return getEnv().MCP_COMPLETE_KEY_MODE ?? 'enforce';
+  },
+
+  /** The service-wide per-IP cap, requests per minute (#441, Amendment A3). */
+  get ipRateLimitPerMinute(): number {
+    return getEnv().API_IP_RATE_LIMIT_PER_MINUTE;
+  },
+
+  /** Thread history limits in estimated tokens (issue #400). */
+  get threadHistory() {
+    const env = getEnv();
     return {
-      apiKey: getEnv().LEADERBOARD_API_KEY,
+      warnTokens: env.THREAD_HISTORY_WARN_TOKENS,
+      blockTokens: env.THREAD_HISTORY_BLOCK_TOKENS,
     };
   },
 

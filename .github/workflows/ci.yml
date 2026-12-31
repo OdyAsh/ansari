@@ -17,14 +17,28 @@ jobs:
     name: api (lint, typecheck, test, build)
     runs-on: ubuntu-latest
     timeout-minutes: 15
+    services:
+      postgres:
+        image: postgres:18
+        env:
+          POSTGRES_DB: ansari_test
+          POSTGRES_USER: postgres
+          POSTGRES_PASSWORD: postgres
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U postgres -d ansari_test"
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 5
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       # No version input: pnpm/action-setup reads the exact version from the
       # root package.json "packageManager" field.
-      - uses: pnpm/action-setup@ea17c68df8912ef543352723c149a84f56e3d413 # v6.1.0
+      - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
 
-      - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version-file: .nvmrc
           cache: pnpm
@@ -53,6 +67,11 @@ jobs:
       - name: Build
         run: pnpm exec turbo run build --filter ansari-api...
 
+      # As apps/api/Dockerfile does after its build (#469): fails when a server
+      # file has no source map or would not carry its map's debug id. No upload.
+      - name: Check the source maps
+        run: node apps/api/scripts/source-maps.mjs prepare apps/api/.next
+
       # The committed dummy env (apps/api/.env.ci) is the single no-secrets env
       # source — every value is deliberately fake. No repository secrets are
       # used anywhere in this workflow.
@@ -65,6 +84,8 @@ jobs:
       # Runs the full suite AND emits a coverage summary. Report-only — there is
       # deliberately no coverage threshold gate yet.
       - name: Test (with coverage)
+        env:
+          POSTGRES_TEST_URL: postgresql://postgres:postgres@localhost:5432/ansari_test
         run: pnpm exec turbo run test:coverage --filter ansari-api...
 
   # Better Auth service (issue #59: apps/auth + packages/auth). Mirrors the `api`
@@ -81,9 +102,9 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
-      - uses: pnpm/action-setup@ea17c68df8912ef543352723c149a84f56e3d413 # v6.1.0
+      - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
 
-      - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version-file: .nvmrc
           cache: pnpm
@@ -110,6 +131,122 @@ jobs:
       - name: Build
         run: pnpm exec turbo run build --filter ansari-auth...
 
+  # TypeScript WhatsApp service (issue #358: apps/whatsapp). Mirrors the `auth` job.
+  # Its id and name say "service" because a job named `whatsapp` used to check
+  # the Python service this app replaced. That job was removed (#462: no CI
+  # job builds, lints or tests the old projects under legacy/), and the Python
+  # service itself was deleted at the 2026-12-19 cutover. `--filter ansari-whatsapp...` selects the app and its
+  # workspace deps (the two config packages, which define no tasks, so expect
+  # "3 packages in scope, 1 task" per step). Nothing in the tests reaches the
+  # network: every outside service is a fake or a mock.
+  whatsapp-service:
+    name: whatsapp service (lint, typecheck, test, build)
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
+
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version-file: .nvmrc
+          cache: pnpm
+          cache-dependency-path: pnpm-lock.yaml
+
+      - name: Install
+        run: pnpm install --frozen-lockfile
+
+      - name: Lint
+        run: pnpm exec turbo run lint --filter ansari-whatsapp...
+
+      # Committed dummy env (apps/whatsapp/.env.ci): every value is deliberately
+      # fake, no repository secrets. Loaded so the service's configuration is
+      # valid wherever a task reads it.
+      - name: Load CI dummy env
+        run: grep -v '^#' apps/whatsapp/.env.ci >> "$GITHUB_ENV"
+
+      - name: Typecheck
+        run: pnpm exec turbo run typecheck --filter ansari-whatsapp...
+
+      - name: Test
+        run: pnpm exec turbo run test --filter ansari-whatsapp...
+
+      - name: Build
+        run: pnpm exec turbo run build --filter ansari-whatsapp...
+
+  # Model evaluation harness (issue #397: apps/eval). It runs apps/api's
+  # facilitator in process but is its own package, so that it is neither in the
+  # api image nor a reason to redeploy the api. No other job reaches it:
+  # `ansari-api...` does not, since apps/api must not depend on the harness.
+  # The suite needs no env and no secrets: it drives a scripted facilitator, and
+  # the api modules it loads read no config at import (#260).
+  eval:
+    name: eval (lint, typecheck, test)
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
+
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version-file: .nvmrc
+          cache: pnpm
+          cache-dependency-path: pnpm-lock.yaml
+
+      # The full install, not `--filter ansari-eval...`: tsc and the tests follow
+      # `@/` into apps/api, whose imports resolve from apps/api/node_modules.
+      - name: Install
+        run: pnpm install --frozen-lockfile
+
+      - name: Lint
+        run: pnpm exec turbo run lint --filter ansari-eval...
+
+      - name: Typecheck
+        run: pnpm exec turbo run typecheck --filter ansari-eval...
+
+      - name: Test
+        run: pnpm exec turbo run test --filter ansari-eval...
+
+  # Repo-wide source scans (issue #458: apps/repo-scans). Rules over the whole
+  # tracked tree, or over every app and package: no RAILWAY_* read in code, the
+  # removed leaderboard variable named nowhere current, no image or video under
+  # codev/ over 300 KiB or over 2 MiB in all (#507), the terms' version, date
+  # and text in agreement (#484), the end-to-end job's image at the Playwright
+  # version the lockfile installs (#608). No other job reaches
+  # the package, since nothing depends on it. Its `test` task is `cache: false`
+  # (apps/repo-scans/turbo.json), so it always runs against the tree as it is.
+  # The suite needs no env and no secrets; it asks git for the tracked files,
+  # which the default shallow checkout answers.
+  repo-scans:
+    name: repo scans (lint, typecheck, test)
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
+
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version-file: .nvmrc
+          cache: pnpm
+          cache-dependency-path: pnpm-lock.yaml
+
+      - name: Install
+        run: pnpm install --frozen-lockfile
+
+      - name: Lint
+        run: pnpm exec turbo run lint --filter ansari-repo-scans...
+
+      - name: Typecheck
+        run: pnpm exec turbo run typecheck --filter ansari-repo-scans...
+
+      - name: Test
+        run: pnpm exec turbo run test --filter ansari-repo-scans...
+
   frontend:
     # Emitted name deliberately unchanged (human decision, spec 48), even though
     # this job now also runs `test` and `build`. Check names are matched by
@@ -124,9 +261,9 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
-      - uses: pnpm/action-setup@ea17c68df8912ef543352723c149a84f56e3d413 # v6.1.0
+      - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
 
-      - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version-file: .nvmrc
           cache: pnpm
@@ -154,10 +291,10 @@ jobs:
 
       # This step exists for @ansari/types specifically — the one package under
       # packages/ with NO consumer, so it sits outside every app's dependency closure
-      # and no `--filter <app>...` can reach it. `./packages/*` now puts four packages
-      # in scope (eslint-config, tsconfig, types, auth); the tasks that RUN are the
-      # lint+typecheck of the two that define them — @ansari/types and @ansari/auth —
-      # so expect "4 packages in scope, 4 tasks".
+      # and no `--filter <app>...` can reach it. `./packages/*` now puts five packages
+      # in scope (eslint-config, tsconfig, types, auth, server-errors); the tasks that RUN
+      # are the lint+typecheck of the three that define them — @ansari/types, @ansari/auth
+      # and @ansari/server-errors — so expect "5 packages in scope, 6 tasks".
       #
       # @ansari/auth is picked up here incidentally (lint+typecheck only); its test AND
       # build coverage live in the dedicated `auth` job above via `ansari-auth...`. The
@@ -174,8 +311,17 @@ jobs:
       # means "both apps", so this enforces that rather than merely claiming it.
       # expo export already runs in Dockerfile.web at deploy time, so this moves
       # an existing failure mode earlier rather than inventing a new one.
+      # The source maps are for the next step, and stay on the runner. Turbo
+      # hashes arguments after `--`, so a cached export without maps is no hit.
+      # The arguments go to every build task in the filter: the first package
+      # under packages/ that gets a build script will receive them too.
       - name: Build
-        run: pnpm exec turbo run build --filter ansari-frontend...
+        run: pnpm exec turbo run build --filter ansari-frontend... -- --source-maps external
+
+      # Session replay, the feedback widget and web vitals must stay out of the
+      # site (#468). Reads the export on disk only; no maps is a failure.
+      - name: Check what is in the web bundle
+        run: node apps/frontend/scripts/check-web-bundle.mjs apps/frontend/dist
 
   gitleaks:
     name: gitleaks (secret scan)

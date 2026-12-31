@@ -6,6 +6,7 @@ import {
   type LayoutChangeEvent,
   type StyleProp,
   type ViewStyle,
+  type ScrollViewInstance,
 } from 'react-native';
 import Animated, {
   ReduceMotion,
@@ -127,7 +128,7 @@ export function SourceStack({
 }) {
   const colors = useColors();
   const reduced = useReducedMotion();
-  const scrollRef = useRef<ScrollView>(null);
+  const scrollRef = useRef<ScrollViewInstance>(null);
   /** Where each source begins in the column, as the cards report it. */
   const offsets = useRef(new Map<number, number>());
   /** A source asked for before its card had been laid out. */
@@ -295,7 +296,7 @@ function AnchorMark({
         <Animated.View
           style={[
             styles.mark,
-            { backgroundColor: tint, borderLeftColor: edge },
+            { backgroundColor: tint, borderStartColor: edge },
             markStyle,
           ]}
         />
@@ -331,6 +332,6 @@ const styles = StyleSheet.create({
   },
   mark: {
     ...StyleSheet.absoluteFill,
-    borderLeftWidth: 2,
+    borderStartWidth: 2,
   },
 });

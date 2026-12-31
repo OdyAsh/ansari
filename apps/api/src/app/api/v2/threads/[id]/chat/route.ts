@@ -1,12 +1,16 @@
 import { NextRequest } from 'next/server';
-import * as Sentry from '@sentry/nextjs';
 import { z } from 'zod';
 import { createErrorResponse } from '@/lib/error-response';
+import { engineFailure, failureAnswer } from '@/lib/report/answers';
+import { FAILURE_TEXTS } from '@/lib/report/failure-texts';
+import { PLACES } from '@/lib/report/places';
+import { withReporting } from '@/lib/report/route';
 import { requireUser } from '@/lib/auth/require-user';
 import { findThreadById, createMessage, findMessagesByThread, persistOrphanToolCalls } from '@/lib/db/threads';
 import { getClientId } from '@/lib/attribution';
 import { maybeGenerateThreadName } from '@/lib/ai/thread-naming';
 import { runFacilitator, type Message } from '@/lib/facilitator/agent';
+import { HISTORY_MESSAGE_TOO_LONG_MESSAGE, incomingMessageTooLong, limitThreadTurn } from '@/lib/facilitator/history-limit';
 import { startHeartbeat, SSE_HEARTBEAT } from '@/lib/streaming/heartbeat';
 import { toolCallsOrNull, type ContentBlock } from '@/db/schema/messages';
 
@@ -18,8 +22,14 @@ const chatSchema = z.object({
   message: z.string().min(1, 'Message is required'),
 });
 
+const SSE_HEADERS = {
+  'Content-Type': 'text/event-stream',
+  'Cache-Control': 'no-cache',
+  Connection: 'keep-alive',
+};
+
 // POST /api/v2/threads/[id]/chat - Send a message and get streaming response
-export async function POST(request: NextRequest, context: RouteContext) {
+export const POST = withReporting(PLACES.threadChatPost, async function POST(request: NextRequest, context: RouteContext) {
   try {
     const authResult = await requireUser(request);
     if ('error' in authResult) {
@@ -44,6 +54,15 @@ export async function POST(request: NextRequest, context: RouteContext) {
     }
 
     const { message } = parseResult.data;
+
+    // A message over the block threshold on its own is answered at once and NOT
+    // stored (issue #400): stored, it would block this thread for good.
+    if (incomingMessageTooLong(message, threadId)) {
+      const frames = [{ type: 'text', content: HISTORY_MESSAGE_TOO_LONG_MESSAGE }, { type: 'done' }];
+      return new Response(frames.map((frame) => `data: ${JSON.stringify(frame)}\n\n`).join(''), {
+        headers: SSE_HEADERS,
+      });
+    }
 
     // Per-client attribution (spec 56). Capture before the stream — the
     // assistant message is written inside the async stream closure.
@@ -103,7 +122,10 @@ export async function POST(request: NextRequest, context: RouteContext) {
         const heartbeat = startHeartbeat(() => safeEnqueue(encoder.encode(SSE_HEARTBEAT)));
 
         try {
-          for await (const event of runFacilitator(messageHistory)) {
+          // Thread history limits (issue #400): a long thread's answer opens with a
+          // notice, and a too-long thread gets the notice instead of a model call.
+          const turn = limitThreadTurn(messageHistory, threadId, () => runFacilitator(messageHistory));
+          for await (const event of turn) {
             heartbeat.touch();
             switch (event.type) {
               case 'text':
@@ -127,11 +149,12 @@ export async function POST(request: NextRequest, context: RouteContext) {
 
               case 'done':
                 if (fullText.trim().length === 0) {
-                  console.error('[chat] empty facilitator answer', { threadId });
-                  Sentry.captureMessage('chat empty answer', { level: 'error', extra: { threadId } });
                   safeEnqueue(
-                    encoder.encode(
-                      `data: ${JSON.stringify({ type: 'error', message: 'The model returned an empty answer. Please try again.' })}\n\n`
+                    failureAnswer(
+                      PLACES.threadChatPostStream,
+                      { condition: 'EmptyAnswer', logAs: '[chat] empty facilitator answer', fields: { threadId } },
+                      { shape: 'sse-error-event' },
+                      FAILURE_TEXTS.emptyAnswer
                     )
                   );
                   safeClose();
@@ -179,8 +202,14 @@ export async function POST(request: NextRequest, context: RouteContext) {
                 break;
 
               case 'error':
+                // The engine's failure is reported here, where the client is told.
                 safeEnqueue(
-                  encoder.encode(`data: ${JSON.stringify({ type: 'error', message: event.data })}\n\n`)
+                  failureAnswer(
+                    PLACES.threadChatPost,
+                    { ...engineFailure(event.failure), logAs: '[chat] facilitator error:', fields: { threadId } },
+                    { shape: 'sse-error-event' },
+                    event.data
+                  )
                 );
                 safeClose();
                 // Tool records from a failed turn (spec 73) — after the client is closed out.
@@ -196,14 +225,11 @@ export async function POST(request: NextRequest, context: RouteContext) {
             }
           }
         } catch (error) {
-          console.error('Stream error:', error);
-          Sentry.captureException(error);
           safeEnqueue(
-            encoder.encode(
-              `data: ${JSON.stringify({
-                type: 'error',
-                message: error instanceof Error ? error.message : 'Unknown error',
-              })}\n\n`
+            failureAnswer(
+              PLACES.threadChatPostStream,
+              { error, logAs: 'Stream error:' },
+              { shape: 'sse-error-event' }
             )
           );
           safeClose();
@@ -213,16 +239,13 @@ export async function POST(request: NextRequest, context: RouteContext) {
       },
     });
 
-    return new Response(stream, {
-      headers: {
-        'Content-Type': 'text/event-stream',
-        'Cache-Control': 'no-cache',
-        Connection: 'keep-alive',
-      },
-    });
+    return new Response(stream, { headers: SSE_HEADERS });
   } catch (error) {
-    console.error('Chat error:', error);
-    Sentry.captureException(error);
-    return createErrorResponse('Failed to process chat message', 500);
+    return failureAnswer(
+      PLACES.threadChatPost,
+      { error, logAs: 'Chat error:' },
+      { shape: 'detail', status: 500 },
+      FAILURE_TEXTS.processChatMessage
+    );
   }
-}
+});

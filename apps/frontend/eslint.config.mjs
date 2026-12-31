@@ -14,18 +14,31 @@ export default [
     // App-specific ignores; the shared base covers node_modules/dist/.expo.
     // `vendor/api-client-react/generated/` is orval output (machine-written,
     // regenerated rather than edited), so it is not hand-lintable.
-    ignores: ['expo-env.d.ts', 'uniwind-types.d.ts', 'vendor/api-client-react/generated/**'],
+    // The last three are what the end-to-end suite writes (#263).
+    ignores: [
+      'expo-env.d.ts',
+      'uniwind-types.d.ts',
+      'vendor/api-client-react/generated/**',
+      'dist-e2e/**',
+      'playwright-report/**',
+      'test-results/**',
+    ],
   },
   {
     // Build scripts run under Node, not in the app bundle.
-    files: ['scripts/**/*.mjs'],
+    files: ['scripts/**/*.mjs', 'e2e/**/*.mjs'],
     languageOptions: {
       globals: { Buffer: 'readonly', process: 'readonly' },
     },
   },
   {
-    // SCOPED OVERRIDE (#262 -> #264). eslint-config-expo 57 ships
-    // eslint-plugin-react-hooks v7, whose React Compiler rules flag 26 sites
+    // Playwright reads a fixture's needs from its first parameter, so `{}` is how one says none.
+    files: ['e2e/*.spec.ts', 'e2e/test.ts'],
+    rules: { 'no-empty-pattern': 'off' },
+  },
+  {
+    // SCOPED OVERRIDE (#262 -> #264). eslint-config-expo (57, and 58 since
+    // #428) ships eslint-plugin-react-hooks v7, whose React Compiler rules flag 26 sites
     // in code ported verbatim from the SDK 54 prototype (which never ran
     // eslint). They mark components the compiler skips optimising, not
     // runtime errors, and each fix restructures a component, which is

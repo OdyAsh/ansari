@@ -28,9 +28,12 @@ import {
   isForwarderHost,
   makeHashes,
   refusal,
-  urlHost,
 } from '../../scripts/cutover/rehearsal-anomalies';
+import { urlHost } from '../../scripts/url-host';
 import { runPsqlFile } from './psql';
+import { bashPath, homeDir, isWindows, posixPathEnv, toPosixPath } from '../helpers/posix';
+// @ts-expect-error: a plain .mjs operator script, no type declarations
+import { baselineSql, migrations } from '../../scripts/cutover/auth-journal.mjs';
 
 const here = dirname(fileURLToPath(import.meta.url));
 const SCRIPTS = resolve(here, '../../scripts/cutover');
@@ -129,11 +132,17 @@ function preflightQuery(heading: string): string {
 let app: PGlite;
 let auth: PGlite;
 
+// This hook's own deadline, above the config's 30 s (#292's value). Two
+// pglite cold starts (the app and auth journals) took 27-53 s when the whole
+// monorepo's tests ran at once on a shared machine (measured for spec 329; the
+// #290/#292/#301 class). 100 s is about twice the observed maximum.
+const SETUP_DEADLINE_MS = 100_000;
+
 beforeEach(async () => {
   bcryptHash ??= await bcrypt.hash(PASSWORD, 4);
   app = await appDatabase();
   auth = await migrate();
-});
+}, SETUP_DEADLINE_MS);
 
 afterEach(async () => {
   await app?.close();
@@ -393,13 +402,22 @@ describe('the copy and the audits', () => {
   });
 });
 
+/** The dry run's baseline file: what `auth-journal.mjs sql` prints (copy.sh hands psql a file descriptor). */
+function baselineFile(sql: string = baselineSql() as string): string {
+  const dir = mkdtempSync(resolve(tmpdir(), 'auth-journal-'));
+  const file = resolve(dir, 'baseline.sql');
+  writeFileSync(file, sql);
+  return file;
+}
+
 /** 01 | 02 as copy.sh --dry-run runs them: the auth database left as found. */
-async function dryCopy(app: PGlite, auth: PGlite, options: { baseline?: boolean } = {}) {
+async function dryCopy(app: PGlite, auth: PGlite, options: { baseline?: boolean | string } = {}) {
   const expected_rows = await expectedRows(app);
   const exported = await runPsqlFile(app, script('01-export-app.sql'));
+  const baseline = options.baseline === true ? baselineFile() : options.baseline;
   return runPsqlFile(auth, script('02-import-auth.sql'), {
     stdin: exported.stdout.join(''),
-    vars: { expected_rows, dry_run: '1', ...(options.baseline ? { dry_run_baseline: '1' } : {}) },
+    vars: { expected_rows, dry_run: '1', ...(baseline ? { dry_run_baseline: baseline } : {}) },
   });
 }
 
@@ -439,6 +457,35 @@ describe('copy.sh --dry-run: the same copy, rolled back', () => {
     } finally {
       await bare.close();
     }
+  });
+
+  it('the baseline is the whole journal: a baseline missing a later migration fails its assertion, naming it', async () => {
+    await seed(app, legacy());
+    const all = migrations() as { tag: string; file: string }[];
+    expect(all.map((m) => m.tag)).toEqual(['0000_auth_schema', '0001_api_key']);
+    // Only 0000's SQL, followed by the full journal's assertion (from the real baseline).
+    const full = baselineSql() as string;
+    const assertion = full.slice(full.indexOf('do $check$'));
+    const only0000 = `${readFileSync(all[0]!.file, 'utf8')}\n${assertion}`;
+    const bare = emptyDatabase();
+    try {
+      await expect(dryCopy(app, bare, { baseline: baselineFile(only0000) })).rejects.toThrow(
+        /auth journal check: not applied: 0001_api_key/
+      );
+      expect(await authSchemas(bare)).toBe(0);
+    } finally {
+      await bare.close();
+    }
+  });
+
+  it('the baseline carries every journal file in order, then the assertion', () => {
+    const sql = baselineSql() as string;
+    const at = (needle: string) => sql.indexOf(needle);
+    expect(at('-- 0000_auth_schema')).toBeGreaterThanOrEqual(0);
+    expect(at('-- 0001_api_key')).toBeGreaterThan(at('-- 0000_auth_schema'));
+    expect(at('CREATE TABLE "auth"."apikey"')).toBeGreaterThan(at('-- 0001_api_key'));
+    expect(at('do $check$')).toBeGreaterThan(at('CREATE TABLE "auth"."apikey"'));
+    expect(sql).not.toContain('phone_number');
   });
 
   it('the guards still fire, and a refused dry run leaves the database as found', async () => {
@@ -721,7 +768,8 @@ describe('the staging anomaly seed (rehearsal-anomalies.ts), through the rehears
   });
 
   it('the CLI exits 2 before generating anything: production, or a laptop shell without the staging word', () => {
-    const tsx = resolve(here, '../../node_modules/.bin/tsx');
+    // `node --import tsx` rather than node_modules/.bin/tsx: on Windows that
+    // shim is an extensionless sh script, which spawnSync cannot execute.
     for (const env of [
       { CUTOVER_ENV: 'production', APP_DATABASE_URL: 'postgresql://u:p@ansari-staging-tailscale-forwarder/railway' },
       // The old variable name means nothing now.
@@ -731,7 +779,7 @@ describe('the staging anomaly seed (rehearsal-anomalies.ts), through the rehears
       { CUTOVER_ENV: 'staging', APP_DATABASE_URL: 'postgresql://u:p@ansari-production-tailscale-forwarder/railway' },
       { CUTOVER_ENV: 'staging', APP_DATABASE_URL: 'postgresql://u:p@roundhouse.proxy.rlwy.net:41234/railway' },
     ]) {
-      const result = spawnSync(tsx, [script('rehearsal-anomalies.ts'), 'seed'], {
+      const result = spawnSync(process.execPath, ['--import', 'tsx', script('rehearsal-anomalies.ts'), 'seed'], {
         env: { PATH: process.env.PATH ?? '', REHEARSAL_PASSWORD: 'x'.repeat(16), ...env },
         encoding: 'utf8',
       });
@@ -846,6 +894,12 @@ describe('copy.sh and complete-tombstones.sh: the operator-environment check (sp
   // fake psql on PATH. The check exits before
   // any real database call; the fake psql logs every call that is not
   // --version, so a run that passed the check shows up in the log.
+  //
+  // Every case here spawns bash, and a bash spawn costs ~0.6 s on Windows
+  // against ~0.01 s on Linux (#517). The loops below run 22 and 9 cases per
+  // script, so the file's own timeout has to cover tens of seconds of process
+  // creation on a loaded machine; a hang still fails, just later.
+  const SPAWN_HEAVY_TIMEOUT_MS = 180_000;
   let repo: string;
   let bin: string;
   let log: string;
@@ -882,8 +936,8 @@ describe('copy.sh and complete-tombstones.sh: the operator-environment check (sp
   });
 
   const run = (name: string, env: Record<string, string | undefined>, args: string[] = []) =>
-    spawnSync('bash', [resolve(repo, 'cutover', name), ...args], {
-      env: { PATH: `${bin}:${process.env.PATH ?? ''}`, HOME: process.env.HOME ?? '', ...env } as NodeJS.ProcessEnv,
+    spawnSync(bashPath(), [toPosixPath(resolve(repo, 'cutover', name)), ...args], {
+      env: { PATH: posixPathEnv(bin), HOME: homeDir(), ...env } as NodeJS.ProcessEnv,
       encoding: 'utf8',
     });
 
@@ -895,7 +949,7 @@ describe('copy.sh and complete-tombstones.sh: the operator-environment check (sp
     }
   };
 
-  it.each(['copy.sh', 'complete-tombstones.sh'])('%s: refuses each condition, before any database call', (name) => {
+  it.each(['copy.sh', 'complete-tombstones.sh'])('%s: refuses each condition, before any database call', { timeout: SPAWN_HEAVY_TIMEOUT_MS }, (name) => {
     const cases: [string, Record<string, string | undefined>, RegExp][] = [
       ['no APP_DATABASE_URL', { ...good(), APP_DATABASE_URL: undefined }, /APP_DATABASE_URL is unset/],
       ['no AUTH_DATABASE_URL', { ...good(), AUTH_DATABASE_URL: '' }, /AUTH_DATABASE_URL is unset/],
@@ -935,7 +989,7 @@ describe('copy.sh and complete-tombstones.sh: the operator-environment check (sp
     AUTH_DATABASE_URL: 'postgresql://u:p@127.0.0.1:5432/copy_auth',
   });
 
-  it.each(['copy.sh', 'complete-tombstones.sh'])('%s --allow-local: loopback only, every other check still runs', (name) => {
+  it.each(['copy.sh', 'complete-tombstones.sh'])('%s --allow-local: loopback only, every other check still runs', { timeout: SPAWN_HEAVY_TIMEOUT_MS }, (name) => {
     const cases: [string, Record<string, string | undefined>, string[], RegExp][] = [
       ['a forwarder host', { ...local(), AUTH_DATABASE_URL: good().AUTH_DATABASE_URL }, ['--allow-local'], /not loopback/],
       ['a public host', { ...local(), APP_DATABASE_URL: 'postgresql://u:p@db.example.com/app' }, ['--allow-local'], /not loopback/],
@@ -956,7 +1010,7 @@ describe('copy.sh and complete-tombstones.sh: the operator-environment check (sp
     expect(psqlCalls()).toBe('');
   });
 
-  it('copy.sh --dry-run: accepted alone or with --allow-local, in either order; every check still runs', () => {
+  it('copy.sh --dry-run: accepted alone or with --allow-local, in either order; every check still runs', { timeout: SPAWN_HEAVY_TIMEOUT_MS }, () => {
     const cases: [string, Record<string, string | undefined>, string[], RegExp][] = [
       ['--dry-run, production', good(), ['--dry-run'], /stdout redirected/],
       ['--dry-run still needs CUTOVER_ENV', { ...good(), CUTOVER_ENV: undefined }, ['--dry-run'], /CUTOVER_ENV must be production or staging/],
@@ -974,7 +1028,21 @@ describe('copy.sh and complete-tombstones.sh: the operator-environment check (sp
     expect(psqlCalls()).toBe('');
   });
 
-  it('copy.sh --dry-run, in a terminal: 02 gets dry_run, the committing audit never runs', () => {
+  // Git for Windows ships no `script`, and winpty cannot give a Node child a
+  // pty, so the cases that need a real terminal are skipped on Windows. The
+  // refusal branch they share ("stdout redirected") is covered by the non-tty
+  // cases above, which run everywhere.
+  const ttySkip = isWindows ? { skip: 'Git for Windows ships no `script`; the refusal branch is covered by the non-tty cases' } : {};
+
+  /** `script` in a terminal: the darwin and linux spellings of the same call. */
+  const ttyRun = (target: string, args: string[] = []) => {
+    const posix = toPosixPath(target);
+    return process.platform === 'darwin'
+      ? (['script', ['-q', '/dev/null', 'bash', posix, ...args]] as const)
+      : (['script', ['-qec', `bash '${posix}' ${args.join(' ')}`, '/dev/null']] as const);
+  };
+
+  it('copy.sh --dry-run, in a terminal: 02 gets dry_run, the committing audit never runs', ttySkip, () => {
     // A fake psql that answers the row count and the schema probe and logs every
     // call's arguments; the pipe into 02 is where it stops (exit 3).
     writeFileSync(
@@ -991,13 +1059,9 @@ describe('copy.sh and complete-tombstones.sh: the operator-environment check (sp
         '',
       ].join('\n')
     );
-    const target = resolve(repo, 'cutover', 'copy.sh');
-    const [cmd, args] =
-      process.platform === 'darwin'
-        ? ['script', ['-q', '/dev/null', 'bash', target, '--dry-run', '--allow-local']]
-        : ['script', ['-qec', `bash ${target} --dry-run --allow-local`, '/dev/null']];
+    const [cmd, args] = ttyRun(resolve(repo, 'cutover', 'copy.sh'), ['--dry-run', '--allow-local']);
     const result = spawnSync(cmd, args, {
-      env: { PATH: `${bin}:${process.env.PATH ?? ''}`, HOME: process.env.HOME ?? '', ...local() } as NodeJS.ProcessEnv,
+      env: { PATH: posixPathEnv(bin), HOME: homeDir(), ...local() } as NodeJS.ProcessEnv,
       encoding: 'utf8',
       stdio: ['ignore', 'pipe', 'pipe'],
     });
@@ -1016,14 +1080,10 @@ describe('copy.sh and complete-tombstones.sh: the operator-environment check (sp
     expect(psqlCalls()).toBe('');
   });
 
-  it.each(['copy.sh', 'complete-tombstones.sh'])('%s --allow-local: in a terminal, loopback hosts pass the check, with a warning', (name) => {
-    const target = resolve(repo, 'cutover', name);
-    const [cmd, args] =
-      process.platform === 'darwin'
-        ? ['script', ['-q', '/dev/null', 'bash', target, '--allow-local']]
-        : ['script', ['-qec', `bash ${target} --allow-local`, '/dev/null']];
+  it.each(['copy.sh', 'complete-tombstones.sh'])('%s --allow-local: in a terminal, loopback hosts pass the check, with a warning', ttySkip, (name) => {
+    const [cmd, args] = ttyRun(resolve(repo, 'cutover', name), ['--allow-local']);
     const result = spawnSync(cmd, args, {
-      env: { PATH: `${bin}:${process.env.PATH ?? ''}`, HOME: process.env.HOME ?? '', ...local(), APP_DATABASE_URL: 'postgresql://u:p@[::1]:5432/copy_app' } as NodeJS.ProcessEnv,
+      env: { PATH: posixPathEnv(bin), HOME: homeDir(), ...local(), APP_DATABASE_URL: 'postgresql://u:p@[::1]:5432/copy_app' } as NodeJS.ProcessEnv,
       encoding: 'utf8',
       stdio: ['ignore', 'pipe', 'pipe'],
     });
@@ -1038,19 +1098,15 @@ describe('copy.sh and complete-tombstones.sh: the operator-environment check (sp
     ['complete-tombstones.sh', 'production'],
     ['copy.sh', 'staging'],
     ['complete-tombstones.sh', 'staging'],
-  ])('%s: in a terminal, with everything right (%s), it passes the check', (name, env) => {
+  ])('%s: in a terminal, with everything right (%s), it passes the check', ttySkip, (name, env) => {
     // Not a git checkout, with an untracked file: the checkout is not checked
     // (owner, 2026-10-19), so this still passes.
     writeFileSync(resolve(repo, 'cutover', 'untracked-notes.md'), 'notes\n');
-    const target = resolve(repo, 'cutover', name);
-    const [cmd, args] =
-      process.platform === 'darwin'
-        ? ['script', ['-q', '/dev/null', 'bash', target]]
-        : ['script', ['-qec', `bash ${target}`, '/dev/null']];
+    const [cmd, args] = ttyRun(resolve(repo, 'cutover', name));
     const result = spawnSync(cmd, args, {
       env: {
-        PATH: `${bin}:${process.env.PATH ?? ''}`,
-        HOME: process.env.HOME ?? '',
+        PATH: posixPathEnv(bin),
+        HOME: homeDir(),
         ...(env === 'staging' ? staging() : good()),
       } as NodeJS.ProcessEnv,
       encoding: 'utf8',

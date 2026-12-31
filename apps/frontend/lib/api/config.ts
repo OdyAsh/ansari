@@ -8,7 +8,11 @@
  * local `apps/api` and `apps/auth` — but staging is the default so a fresh
  * checkout boots without any `.env.local`. The two defaults name the SAME
  * environment, so an env-less build never signs in at one environment and
- * calls the API of another.
+ * calls the API of another. The defaults serve local `expo start` and
+ * `expo export`, and `development` and `preview` phone builds and updates. The
+ * web image (`Dockerfile.web`) refuses to build without both variables
+ * (`scripts/check-web-env.mjs`, #317), and so do phone builds and updates for
+ * the `production` channel (`scripts/check-phone-env.mjs`, #529).
  *
  * `EXPO_PUBLIC_*` vars are inlined at bundle time, so a change here requires an
  * `expo start` restart to take effect. Each `process.env.EXPO_PUBLIC_*` access

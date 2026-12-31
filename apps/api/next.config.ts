@@ -1,13 +1,21 @@
 import type { NextConfig } from "next";
-import { withSentryConfig } from "@sentry/nextjs";
+import { withSentryConfig } from "@sentry/nextjs/config";
+import { API_CORS_HEADERS } from "./lib/cors-headers";
 
 const nextConfig: NextConfig = {
-  // @ansari/types exports raw `.ts` (no build step), so Next must compile it.
-  transpilePackages: ["@ansari/types"],
+  // @ansari/types and @ansari/server-errors export raw `.ts` (no build step),
+  // so Next must compile them.
+  transpilePackages: ["@ansari/types", "@ansari/server-errors"],
   // Lint runs as its own step (`pnpm lint`) and in CI; keep `next build`
   // decoupled from ESLint so the build gate isn't coupled to lint findings.
   eslint: {
     ignoreDuringBuilds: true,
+  },
+  // Source maps of the server code (#469): scripts/source-maps.mjs uploads them
+  // from the image build and deletes them. Nothing in a browser reports.
+  webpack(config, { dev, isServer }) {
+    if (!dev && isServer) config.devtool = "source-map";
+    return config;
   },
   async headers() {
     return [
@@ -20,14 +28,13 @@ const nextConfig: NextConfig = {
         // per-environment allowlist to get wrong; headers() is compiled at
         // build, and the image builds with the dummy .env.ci.
         source: "/api/:path*",
-        headers: [
-          { key: "Access-Control-Allow-Origin", value: "*" },
-          { key: "Access-Control-Allow-Methods", value: "GET,DELETE,PATCH,POST,PUT,OPTIONS" },
-          { key: "Access-Control-Allow-Headers", value: "Authorization, Content-Type, X-Ansari-Client, X-CSRF-Token, X-Requested-With, Accept, Accept-Version, Content-Length, Content-MD5, Date, X-Api-Version" },
-        ],
+        // Shared with the middleware's own 429s (lib/cors-headers.ts).
+        headers: API_CORS_HEADERS.map(({ key, value }) => ({ key, value })),
       },
     ];
   },
 };
 
-export default withSentryConfig(nextConfig);
+// The SDK's own source-map handling is off, so that `next build` never needs the
+// upload token: scripts/source-maps.mjs does it, in a stage of its own (#469).
+export default withSentryConfig(nextConfig, { sourcemaps: { disable: true } });
